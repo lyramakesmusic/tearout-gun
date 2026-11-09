@@ -13,7 +13,7 @@ struct Priors {
     guns: Vec<Vec<Option<f64>>>,
 }
 struct Ref { median: [f64; 8], mad: [f64; 8] }
-const KEYS: [&str; 8] = ["noisy", "peaky", "move", "crest", "harsh", "subMid", "midSustain", "midLate"];
+pub const KEYS: [&str; 8] = ["noisy", "peaky", "move", "crest", "harsh", "subMid", "midSustain", "midLate"];
 
 fn by_id(o: &serde_json::Value) -> Vec<Option<f64>> { SPEC.iter().map(|s| o.get(s.id).and_then(|v| v.as_f64())).collect() }
 
@@ -52,7 +52,7 @@ pub fn randomize(p: &Params, r: &mut Rng) -> Params {
     let anchor = if pr.guns.is_empty() { None } else { pr.guns.get((r.next() * pr.guns.len() as f64) as usize) };
     for i in 0..N {
         let s = &SPEC[i];
-        if s.group.starts_with("sample") || i == LEN || (s.group == "burst" && s.id != "b_jitter") { continue; }
+        if !crate::presets::in_engine(i, 0) || s.group.starts_with("sample") || i == LEN || (s.group == "burst" && s.id != "b_jitter") { continue; }
         if i == SEED { q.0[i] = 1.0 + (r.next() * 9999.0).floor(); continue; }
         let fitted = anchor.and_then(|a| a[i]);
         // a knob the fit never set whose default sits at a range end is a feature switch (layer delays and
@@ -79,9 +79,10 @@ fn is_tail(id: &str) -> bool {
 /// A nearby variation: continuous knobs nudged, tails gently; anything switched off stays off.
 pub fn mutate(p: &Params, r: &mut Rng, amt: f64) -> Params {
     let mut q = p.clone();
+    let engine = crate::presets::engine_of(p);
     for i in 0..N {
         let s = &SPEC[i];
-        if s.group.starts_with("sample") || s.group == "burst" || s.group == "global" || s.scale == Scale::Int { continue; }
+        if !crate::presets::in_engine(i, engine) || s.group.starts_with("sample") || s.group == "burst" || s.group == "global" || s.scale == Scale::Int { continue; }
         let u = to_norm(s, q.0[i]);
         if u <= 0.002 || (s.id.ends_with("_lvl") && q.0[i] <= -59.0) { continue; }
         q.0[i] = from_norm(s, u + gauss(r) * amt * if is_tail(s.id) { 0.4 } else { 1.0 });
@@ -150,9 +151,10 @@ fn balance(e: &mut Engine, mut q: Params, locked: &[&str]) -> Params {
 pub fn keep(p: &Params, mut q: Params, locked: &[&str]) -> Params {
     if locked.is_empty() { return q; }
     let tops = locked.iter().any(|g| ["tr", "body", "synth", "spice"].contains(g));
+    let sub_808 = locked.contains(&"e8_sub");
     for i in 0..N {
         let g = SPEC[i].group;
-        if locked.contains(&g) || g == "master" || (tops && g == "crunch") { q.0[i] = p.0[i]; }
+        if locked.contains(&g) || ["master", "sn_bus", "sn_width", "e8_post"].contains(&g) || (tops && g == "crunch") || (sub_808 && g == "e8_fm") { q.0[i] = p.0[i]; }
     }
     q.0[SEED] = p.0[SEED];
     q
@@ -215,9 +217,11 @@ pub fn features(x: &[f32]) -> [f64; 8] {
     ]
 }
 
-pub fn gun_score(f: &[f64; 8]) -> f64 {
-    let r = gun_ref();
-    (0..8).map(|k| ((f[k] - r.median[k]).abs() / (1.4826 * r.mad[k] + 1e-9)).min(4.0)).sum::<f64>() / 8.0
+pub fn gun_score(f: &[f64; 8]) -> f64 { let r = gun_ref(); ref_score(f, &r.median, &r.mad) }
+
+/// Mean of clipped robust z-scores against a reference: lower is closer.
+pub fn ref_score(f: &[f64; 8], median: &[f64; 8], mad: &[f64; 8]) -> f64 {
+    (0..8).map(|k| ((f[k] - median[k]).abs() / (1.4826 * mad[k] + 1e-9)).min(4.0)).sum::<f64>() / 8.0
 }
 
 /// Mids should be a block over the sub, not the sub's own clipping buzz riding its peaks.
@@ -244,7 +248,9 @@ pub enum Mode { Randomize, Mutate }
 
 /// Put back any stem whose on/off state differs between `p` and `q` (a level at or under -59 dB is off).
 pub fn hold_stems(p: &Params, q: &mut Params) {
-    for l in [SUB_LVL, TR_LVL, BODY_LVL, SYN_LVL, SPICE_LVL, REV_LVL, S1_LVL, S1_LVL + 10, S1_LVL + 20] {
+    let engine = crate::presets::engine_of(p);
+    let lanes: Vec<usize> = if engine == 0 { vec![SUB_LVL, TR_LVL, BODY_LVL, SYN_LVL, SPICE_LVL, REV_LVL, S1_LVL, S1_LVL + 10, S1_LVL + 20] } else { crate::worker::engine_lanes(engine).iter().map(|l| l.1).collect() };
+    for l in lanes {
         if (q.0[l] > -59.0) != (p.0[l] > -59.0) { q.0[l] = p.0[l]; }
     }
 }
@@ -252,6 +258,7 @@ pub fn hold_stems(p: &Params, q: &mut Params) {
 /// Best of `k` candidates per thread over `threads` threads; lower score is more gun-like. Knobs in the
 /// `locked` groups stay as they are in `p`.
 pub fn roll(mode: Mode, p: &Params, seed: f64, threads: usize, k: usize, locked: &[&str]) -> Params {
+    let engine = crate::presets::engine_of(p);
     let limit = if mode == Mode::Mutate { (mono_shot(&mut Engine::new(), p).1 + 3.0).max(-25.0) } else { f64::INFINITY };
     let best = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads)
@@ -264,6 +271,11 @@ pub fn roll(mode: Mode, p: &Params, seed: f64, threads: usize, k: usize, locked:
                     while i < k {
                         let q = match mode {
                             Mode::Mutate => keep(p, mutate(p, &mut r, 0.06), locked),
+                            Mode::Randomize if engine != 0 => {
+                                let mut q = if engine == 1 { crate::recipes::roll_snare(p, &mut r, locked) } else { crate::recipes::roll_808(p, &mut r, locked) };
+                                crate::presets::retune(&mut q, p.0[NOTE]);
+                                keep(p, q, locked)
+                            }
                             Mode::Randomize => {
                                 // candidates move to the note they will play at, the sub and synth to that
                                 // note's octave nearest their design, as the presets do
@@ -279,8 +291,10 @@ pub fn roll(mode: Mode, p: &Params, seed: f64, threads: usize, k: usize, locked:
                         let (m, late) = mono_shot(&mut e, &q);
                         tries += 1;
                         if late > limit && tries < 3 * k { continue; }
-                        let s = gun_score(&features(&m)) + lock_penalty(&m);
+                        // 808s have no reference to rank against: the first that passes is the roll
+                        let s = match engine { 0 => gun_score(&features(&m)) + lock_penalty(&m), 1 => { let (md, mad) = crate::recipes::snare_ref(); ref_score(&features(&m), md, mad) } _ => 0.0 };
                         if best.as_ref().map_or(true, |b| s < b.0) { best = Some((s, q)); }
+                        if engine == 2 { break; }
                         i += 1;
                     }
                     best
@@ -291,7 +305,7 @@ pub fn roll(mode: Mode, p: &Params, seed: f64, threads: usize, k: usize, locked:
     });
     let mut q = best.map(|b| b.1).unwrap_or_else(|| p.clone());
     // the chosen sound's sub sits on the note
-    if !locked.contains(&"sub") { if let Some(t) = sub_on_note(&mut Engine::new(), &q) { q.0[SUB_TUNE] = t; } }
+    if engine == 0 && !locked.contains(&"sub") { if let Some(t) = sub_on_note(&mut Engine::new(), &q) { q.0[SUB_TUNE] = t; } }
     q
 }
 

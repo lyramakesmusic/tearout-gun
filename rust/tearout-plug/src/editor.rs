@@ -54,8 +54,14 @@ struct Ui {
     sel: &'static str,
     /// the time window's widest span last frame, ms
     full_span: f64,
+    /// the engine menu is open; where its button and the preset name sit
+    engine_open: bool,
+    engine_rect: Rect,
+    preset_rect: Rect,
+    /// a switch of engine to make at the start of the next frame
+    pending_engine: Option<usize>,
     /// level a switched-off section returns to
-    mem: [f32; 8],
+    mem: [f32; 12],
     presets_open: bool,
     anchor: Option<tearout_dsp::Params>,
     last_mutation: Option<tearout_dsp::Params>,
@@ -96,7 +102,7 @@ pub fn create(params: Arc<PlugParams>, shared: Arc<Shared>, _notes: Sender<u8>) 
     let list = crate::presets::list();
     let saved = params.preset.read().map(|n| n.clone()).unwrap_or_default();
     let preset = list.iter().position(|e| e.key() == saved).or_else(|| crate::presets::index_of(&saved)).unwrap_or_else(crate::presets::default_index);
-    let st = Ui { tab: Tab::Stems, preset, list, naming: None, view: None, tex: Vec::new(), title: None, ztex: Vec::new(), zoom: None, credit: None, seen: 0, sel: "mix", full_span: 0.0, mem: [0.8; 8], presets_open: false, anchor: None, last_mutation: None, want_sel: None, editing: None, keys_on: crate::STANDALONE.load(Ordering::Relaxed), keys_oct: 2, keys_vel: 0.8, keys_moved: -10.0, notes_seen: 0, note_t: -10.0, live: [-60.0; crate::analysis::TOB_BANDS], live_t: 0.0, header_x: 400.0, renaming: None, t0: 0.0, span: VIEW_MS, lane_scroll: 0.0, show_spec: true, show_wave: true, show_handles: true, rng: tearout_dsp::dsp::Rng::new((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7) % 9973) as f64 + 1.0) };
+    let st = Ui { tab: Tab::Stems, preset, list, naming: None, view: None, tex: Vec::new(), title: None, ztex: Vec::new(), zoom: None, credit: None, seen: 0, sel: "mix", full_span: 0.0, engine_open: false, engine_rect: Rect::NOTHING, preset_rect: Rect::NOTHING, pending_engine: None, mem: [0.8; 12], presets_open: false, anchor: None, last_mutation: None, want_sel: None, editing: None, keys_on: crate::STANDALONE.load(Ordering::Relaxed), keys_oct: 2, keys_vel: 0.8, keys_moved: -10.0, notes_seen: 0, note_t: -10.0, live: [-60.0; crate::analysis::TOB_BANDS], live_t: 0.0, header_x: 400.0, renaming: None, t0: 0.0, span: if params.gun.snapshot().0[ENGINE] > 0.5 { 1e9 } else { VIEW_MS }, lane_scroll: 0.0, show_spec: true, show_wave: true, show_handles: true, rng: tearout_dsp::dsp::Rng::new((std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7) % 9973) as f64 + 1.0) };
     let p2 = params.clone();
     params.editor_state.set_host_resizable(fit_size);
     create_egui_editor(params.editor_state.clone(), st, |ctx, st| { setup(ctx); st.reopen(); }, move |ctx, setter, st| frame(ctx, setter, st, &p2, &shared))
@@ -176,6 +182,8 @@ struct Cx<'a> {
 
 impl<'a> Cx<'a> {
     fn painter(&self) -> egui::Painter { self.ui.painter().clone() }
+    /// The engine the knobs are on: 0 gun, 1 snare, 2 808.
+    fn eng(&self) -> usize { (self.gun(ENGINE).round() as usize).min(2) }
     fn gun(&self, i: usize) -> f64 { from_norm(&SPEC[i], self.p.gun.p[i].unmodulated_normalized_value() as f64) }
     fn set_norm(&self, i: usize, u: f32) {
         let fp = &self.p.gun.p[i];
@@ -197,7 +205,7 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// `TEAROUT_SHOT` (for screenshots): space-separated `knobs`, `presets`, `sample=<path, %20 for spaces>`, `sel=<lane>`, `tip=<x>,<y>` (a knob's tip shown there).
+/// `TEAROUT_SHOT` (for screenshots): space-separated `knobs`, `presets`, `snare`, `808`, `sample=<path, %20 for spaces>`, `sel=<lane>`, `tip=<x>,<y>` (a knob's tip shown there).
 fn shot_hooks(ctx: &Context, st: &mut Ui, params: &PlugParams, setter: &ParamSetter) {
     static SHOT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let words = SHOT.get_or_init(|| std::env::var("TEAROUT_SHOT").map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_default());
@@ -208,6 +216,8 @@ fn shot_hooks(ctx: &Context, st: &mut Ui, params: &PlugParams, setter: &ParamSet
             match w.as_str() {
                 "knobs" => st.tab = Tab::Knobs,
                 "presets" => { st.presets_open = true; st.list = crate::presets::list(); }
+                "snare" => st.pending_engine = Some(1),
+                "808" => st.pending_engine = Some(2),
                 w if w.starts_with("sample=") => {
                     if let Ok(mut sm) = params.samples.write() { sm[0] = w[7..].replace("%20", " "); }
                     let fp = &params.gun.p[S1_LVL];
@@ -249,12 +259,14 @@ fn frame(ctx: &Context, setter: &ParamSetter, st: &mut Ui, params: &Arc<PlugPara
     if (zoom - scale).abs() > 1e-3 { ctx.set_zoom_factor(scale); }
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG)).show(ctx, |ui| {
         let mut cx = Cx { ui, setter, p: params, sh };
+        if let Some(e) = st.pending_engine.take() { switch_engine(&cx, st, e); }
         header(&mut cx, st);
         match st.tab {
             Tab::Stems => { stems(&mut cx, st); core_strip(&mut cx, st); }
             Tab::Knobs => knobs_tab(&mut cx, st),
         }
         if st.presets_open { preset_menu(&mut cx, st); }
+        if st.engine_open { engine_menu(&mut cx, st); }
         if crate::STANDALONE.load(Ordering::Relaxed) { computer_keys(&mut cx, st); }
         drop_zone(&mut cx, st);
         resize_corner(&mut cx, scale);
@@ -272,6 +284,7 @@ fn is_audio(p: &std::path::Path) -> bool {
 /// Audio files dragged over the editor layer into a sample slot: the one under the pointer, else the first
 /// empty one, else the selected sample lane's.
 fn drop_zone(cx: &mut Cx, st: &mut Ui) {
+    if cx.eng() == 2 { return; } // an 808 has no sample layers
     let (hover, dropped) = cx.ui.input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).any(|p| is_audio(&p)), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).filter(|p| is_audio(p)).collect::<Vec<_>>()));
     if hover {
         let zone = Rect::from_min_max(pos2(14.0, LANES_TOP - 4.0), pos2(W - 14.0, STRIP_TOP - 8.0));
@@ -343,13 +356,27 @@ fn header(cx: &mut Cx, st: &mut Ui) {
     let th = 13.0;
     let tw = th * TITLE_SIZE[0] as f32 / TITLE_SIZE[1] as f32;
     pt.image(tex, Rect::from_min_size(pos2(16.0, y - th / 2.0), vec2(tw, th)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_rgba_unmultiplied(200, 200, 200, 190));
-    let mut x = 16.0 + tw + 20.0;
-    let n = st.list.len().max(1);
-    if cx.button(Rect::from_min_size(pos2(x - 4.0, 8.0), vec2(16.0, 24.0)), "prev", "‹", Color32::TRANSPARENT, DIM, sans(16.0)) { load_preset(cx, st, (st.preset + n - 1) % n); }
+    let mut x = 16.0 + tw + 16.0;
+    // the engine: a fixed-width button, its menu below it
+    let eng = cx.eng();
+    let ew = ENGINE_NAMES.iter().map(|n| cx.text_w(n, semi(12.0))).fold(0.0, f32::max) + 26.0;
+    let er = Rect::from_min_size(pos2(x, 8.0), vec2(ew, 24.0));
+    let eresp = cx.ui.interact(er, egui::Id::new("engine"), Sense::click());
+    if let Some(t) = crate::tips::tip("engine") { tip(&eresp, t); }
+    if eresp.clicked() { st.engine_open = !st.engine_open; st.presets_open = false; }
+    st.engine_rect = er;
+    let lit = st.engine_open || eresp.hovered();
+    pt.rect_filled(er, CornerRadius::same(4), if lit { Color32::from_rgb(0x2e, 0x2e, 0x31) } else { Color32::from_rgb(0x1c, 0x1c, 0x1e) });
+    cx.text(pos2(er.left() + 8.0, y), egui::Align2::LEFT_CENTER, ENGINE_NAMES[eng], semi(12.0), if lit { BRIGHT } else { TEXT });
+    let c = pos2(er.right() - 9.0, y + 1.0);
+    pt.add(Shape::convex_polygon(vec![pos2(c.x - 3.5, c.y - 2.0), pos2(c.x + 3.5, c.y - 2.0), pos2(c.x, c.y + 2.5)], DIM, Stroke::NONE));
+    x += ew + 14.0;
+    if cx.button(Rect::from_min_size(pos2(x - 4.0, 8.0), vec2(16.0, 24.0)), "prev", "‹", Color32::TRANSPARENT, DIM, sans(16.0)) { step_preset(cx, st, -1); }
     x += 16.0;
-    let name = st.list.get(st.preset).map(|p| p.name.clone()).unwrap_or_default();
+    let name = st.list.get(st.preset).filter(|p| p.engine == eng).map(|p| p.name.clone()).unwrap_or_default();
     let nw = cx.text_w(&name, semi(13.0)).max(70.0);
     let nr = Rect::from_min_size(pos2(x - 4.0, 8.0), vec2(nw + 8.0, 24.0));
+    st.preset_rect = nr;
     // a name that would replace another saved preset asks first: enter again replaces it
     let ask_id = egui::Id::new("save-replace");
     let asking = cx.ui.ctx().data(|d| d.get_temp::<String>(ask_id)).filter(|a| st.naming.as_ref().is_some_and(|b| b.trim() == a));
@@ -375,15 +402,15 @@ fn header(cx: &mut Cx, st: &mut Ui) {
         }
     } else {
         let nresp = cx.ui.interact(nr, egui::Id::new("preset-name"), Sense::click());
-        if nresp.clicked() { st.presets_open = !st.presets_open; if st.presets_open { st.list = crate::presets::list(); } }
+        if nresp.clicked() { st.presets_open = !st.presets_open; st.engine_open = false; if st.presets_open { st.list = crate::presets::list(); } }
         cx.text(pos2(x, y), egui::Align2::LEFT_CENTER, &name, semi(13.0), if nresp.hovered() || st.presets_open { BRIGHT } else { TEXT });
         // edited since it was loaded
-        if st.list.get(st.preset).is_some_and(|e| !same(&e.p, &cx.p.gun.snapshot())) {
+        if st.list.get(st.preset).is_some_and(|e| e.engine == eng && !same(&e.p, &cx.p.gun.snapshot())) {
             cx.text(pos2(x + cx.text_w(&name, semi(13.0)) + 4.0, y - 1.0), egui::Align2::LEFT_CENTER, "•", semi(13.0), DIM);
         }
     }
     x += nw.max(if st.naming.is_some() { 120.0 } else { 0.0 }) + ask_w + 6.0;
-    if cx.button(Rect::from_min_size(pos2(x - 4.0, 8.0), vec2(16.0, 24.0)), "next", "›", Color32::TRANSPARENT, DIM, sans(16.0)) { load_preset(cx, st, (st.preset + 1) % n); }
+    if cx.button(Rect::from_min_size(pos2(x - 4.0, 8.0), vec2(16.0, 24.0)), "next", "›", Color32::TRANSPARENT, DIM, sans(16.0)) { step_preset(cx, st, 1); }
     x += 18.0;
     // save: a floppy disk
     let sr = Rect::from_center_size(pos2(x + 6.0, y), vec2(20.0, 22.0));
@@ -533,9 +560,91 @@ fn header(cx: &mut Cx, st: &mut Ui) {
 fn load_preset(cx: &Cx, st: &mut Ui, i: usize) {
     let Some(pre) = st.list.get(i).cloned() else { return };
     st.preset = i;
-    for k in 0..tearout_dsp::N { cx.set_val(k, pre.p.0[k]); }
+    for k in 0..tearout_dsp::N { if crate::presets::in_engine(k, pre.engine) { cx.set_val(k, pre.p.0[k]); } }
     if pre.user { if let Ok(mut s) = cx.p.samples.write() { *s = pre.samples.clone(); } }
     if let Ok(mut n) = cx.p.preset.write() { *n = pre.key(); }
+}
+
+const ENGINE_NAMES: [&str; 3] = ["gun", "snare", "808"];
+
+/// The next preset of the current engine, `d` steps along its part of the list.
+fn step_preset(cx: &Cx, st: &mut Ui, d: i32) {
+    let e = cx.eng();
+    let ids: Vec<usize> = st.list.iter().enumerate().filter(|(_, p)| p.engine == e).map(|(i, _)| i).collect();
+    if ids.is_empty() { return; }
+    let at = ids.iter().position(|&i| i == st.preset).unwrap_or(0) as i32;
+    load_preset(cx, st, ids[(at + d).rem_euclid(ids.len() as i32) as usize]);
+}
+
+/// Change instrument. Each engine keeps its own knobs, and what the engines share (note, length, seed, sample
+/// layers, the preset showing) comes back as it was left. An engine opened for the first time starts on its first preset.
+fn switch_engine(cx: &Cx, st: &mut Ui, e: usize) {
+    let cur = cx.eng();
+    if e == cur { return; }
+    let sample_ids: Vec<usize> = (0..tearout_dsp::N).filter(|&i| SPEC[i].group.starts_with("sample")).collect();
+    let left = crate::params::EngineLeft {
+        note: cx.gun(NOTE),
+        len: cx.gun(LEN),
+        seed: cx.gun(SEED),
+        preset: st.list.get(st.preset).map(|p| p.key()).unwrap_or_default(),
+        sample_knobs: sample_ids.iter().map(|&i| cx.gun(i)).collect(),
+        samples: cx.p.samples.read().map(|s| s.clone()).unwrap_or_default(),
+        sample_names: cx.p.sample_names.read().map(|s| s.clone()).unwrap_or_default(),
+    };
+    let back = cx.p.engine_left.write().ok().and_then(|mut l| { l[cur] = Some(left); l[e].clone() });
+    cx.sh.mute.store(0, Ordering::Relaxed);
+    cx.sh.solo.store(0, Ordering::Relaxed);
+    cx.sh.locked.lock().unwrap().clear();
+    cx.set_val(ENGINE, e as f64);
+    st.anchor = None;
+    st.last_mutation = None;
+    st.sel = "mix";
+    st.lane_scroll = 0.0;
+    st.t0 = 0.0;
+    st.span = if e == 0 { VIEW_MS } else { 1e9 };
+    st.list = crate::presets::list();
+    let first = st.list.iter().position(|p| p.engine == e);
+    let (samples, names) = match back {
+        Some(l) => {
+            cx.set_val(NOTE, l.note);
+            cx.set_val(LEN, l.len);
+            cx.set_val(SEED, l.seed);
+            for (&i, &v) in sample_ids.iter().zip(&l.sample_knobs) { cx.set_val(i, v); }
+            st.preset = st.list.iter().position(|p| p.key() == l.preset).or(first).unwrap_or(0);
+            (l.samples, l.sample_names)
+        }
+        None => {
+            if let Some(i) = first { load_preset(cx, st, i); }
+            (Default::default(), Default::default())
+        }
+    };
+    if let Ok(mut s) = cx.p.samples.write() { *s = samples; }
+    if let Ok(mut n) = cx.p.sample_names.write() { *n = names; }
+    if let Ok(mut n) = cx.p.preset.write() { *n = st.list.get(st.preset).map(|p| p.key()).unwrap_or_default(); }
+}
+
+fn engine_menu(cx: &mut Cx, st: &mut Ui) {
+    let row = 24.0;
+    let area = Rect::from_min_size(pos2(st.engine_rect.left(), 40.0), vec2(st.engine_rect.width().max(90.0), ENGINE_NAMES.len() as f32 * row + 8.0));
+    let ctx = cx.ui.ctx().clone();
+    let current = cx.eng();
+    let mut pick = None;
+    let resp = egui::Area::new(egui::Id::new("engine-menu")).fixed_pos(area.min).order(egui::Order::Foreground).show(&ctx, |ui| {
+        let pt = ui.painter().clone();
+        pt.rect_filled(area.translate(vec2(0.0, 2.0)).expand(1.0), CornerRadius::same(5), Color32::from_black_alpha(90));
+        pt.rect_filled(area, CornerRadius::same(4), Color32::from_rgb(0x1c, 0x1c, 0x1e));
+        ui.set_min_size(area.size());
+        for (k, name) in ENGINE_NAMES.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(area.left(), area.top() + 4.0 + k as f32 * row), vec2(area.width(), row));
+            let rr = ui.interact(r, egui::Id::new(("engine-row", k)), Sense::click());
+            if rr.hovered() { pt.rect_filled(r.shrink2(vec2(4.0, 1.0)), CornerRadius::same(3), Color32::from_rgb(0x2e, 0x2e, 0x31)); }
+            pt.text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, *name, if k == current { semi(12.0) } else { sans(12.0) }, if k == current { BRIGHT } else { TEXT });
+            if rr.clicked() { pick = Some(k); }
+        }
+    });
+    let at = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
+    if let Some(e) = pick { st.pending_engine = Some(e); st.engine_open = false; }
+    else if ctx.input(|i| i.pointer.any_pressed()) && !resp.response.rect.contains(at) && !st.engine_rect.contains(at) { st.engine_open = false; }
 }
 
 /// Ask for a new Tearout Farm folder.
@@ -576,6 +685,10 @@ fn stems(cx: &mut Cx, st: &mut Ui) {
         cx.text(pos2(W / 2.0, 280.0), egui::Align2::CENTER_CENTER, "rendering", sans(12.0), DIMMER);
         return;
     };
+    if crate::presets::engine_of(&view.p) != cx.eng() {
+        cx.text(pos2(W / 2.0, 280.0), egui::Align2::CENTER_CENTER, "rendering", sans(12.0), DIMMER);
+        return;
+    }
     time_window(cx, st, &view);
     // the mix stays at the top; the stems below it keep their height and scroll
     let (mix_h, gap) = (130.0, 6.0);
@@ -586,7 +699,8 @@ fn stems(cx: &mut Cx, st: &mut Ui) {
     let n = view.lanes.len().saturating_sub(1);
     // stems share the space while each keeps a usable height; past that they scroll, sized so the next peeks in
     let fit = (area.height() + gap) / n.max(1) as f32 - gap;
-    let stem_h = if fit >= 72.0 { 72.0 } else if fit >= 58.0 { fit } else { (area.height() + gap) / 4.4 - gap };
+    let tall = if cx.eng() == 2 { 150.0 } else { 72.0 }; // an 808's two lanes share the whole area
+    let stem_h = if fit >= tall { tall } else if fit >= 58.0 { fit } else { (area.height() + gap) / 4.4 - gap };
     let total = n as f32 * (stem_h + gap) - gap;
     let room = (total - area.height()).max(0.0);
     let over = cx.ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| area.contains(p));
@@ -612,9 +726,11 @@ fn stems(cx: &mut Cx, st: &mut Ui) {
 fn lane(cx: &mut Cx, st: &mut Ui, view: &View, li: usize, y: f32, h: f32) {
     let pt = cx.painter();
     let ln = &view.lanes[li];
-    let col = rgb(ln.color);
+    // an 808's noise lane stays on screen while it's off, greyed, with its speaker to bring it in
+    let off = cx.eng() == 2 && ln.name == "noise" && cx.gun(E8_N_LVL) <= -59.0;
+    let col = if off { Color32::from_rgb(0x5c, 0x5c, 0x5e) } else { rgb(ln.color) };
     // mute and solo: what plays, leaving the patch alone
-    if let Some(bit) = crate::worker::lane_bit(ln.name) {
+    if let Some(bit) = crate::worker::lane_bit(cx.eng(), ln.name) {
         for (k, (tag, flags)) in [("M", &cx.sh.mute), ("S", &cx.sh.solo)].into_iter().enumerate() {
             let on = flags.load(Ordering::Relaxed) & (1 << bit) != 0;
             let r = Rect::from_center_size(pos2(25.0, y + h / 2.0 + if k == 0 { -17.0 } else { 0.0 }), vec2(16.0, 15.0));
@@ -652,11 +768,20 @@ fn lane(cx: &mut Cx, st: &mut Ui, view: &View, li: usize, y: f32, h: f32) {
         }
     } else if li != 0 { cx.text(pos2(NAME_X, y + h / 2.0 - 7.0), egui::Align2::LEFT_CENTER, ln.name, semi(12.0), col); }
     // a stem's level reads live from its knob and drags up and down; double-click resets it
-    let lvl_id = crate::worker::LAYERS.iter().find(|l| l.0 == ln.name).map(|l| l.1).or((ln.name == "reverb").then_some(REV_LVL));
-    let lvl = match lvl_id { Some(i) => format!("{:.1}", cx.gun(i)), None => format!("{:.1} pk", view.peak_db) }.replace('-', "−");
+    let lvl_id = if cx.eng() != 0 { crate::worker::engine_lanes(cx.eng()).iter().find(|l| l.0 == ln.name).map(|l| l.1) } else { crate::worker::LAYERS.iter().find(|l| l.0 == ln.name).map(|l| l.1).or((ln.name == "reverb").then_some(REV_LVL)) };
+    let lvl = if off { "off".to_string() } else { match lvl_id { Some(i) => format!("{:.1}", cx.gun(i)), None => format!("{:.1} pk", view.peak_db) }.replace('-', "−") };
+    if cx.eng() == 2 && ln.name == "noise" {
+        let br = Rect::from_center_size(pos2(LANE_X - 14.0, y + h / 2.0 - 7.0), vec2(16.0, 16.0));
+        let resp = cx.ui.interact(br, egui::Id::new("808-noise-switch"), Sense::click());
+        tip(&resp, if off { "turn the noise layer on" } else { "turn the noise layer off" });
+        power_icon(cx, br.center(), if resp.hovered() { BRIGHT } else { col }, !off);
+        if resp.clicked() {
+            if off { cx.set_norm(E8_N_LVL, st.mem[2].max(0.3)); } else { st.mem[2] = cx.p.gun.p[E8_N_LVL].unmodulated_normalized_value(); cx.set_norm(E8_N_LVL, 0.0); }
+        }
+    }
     let mut lc = DIMMER;
     if let Some(i) = lvl_id {
-        let vr = Rect::from_min_size(pos2(if lane_group(ln.name).is_some() { NAME_X - 4.0 } else { 46.0 }, y + h / 2.0 + 1.0), vec2(48.0, 16.0));
+        let vr = Rect::from_min_size(pos2(if lane_group(cx.eng(), ln.name).is_some() { NAME_X - 4.0 } else { 46.0 }, y + h / 2.0 + 1.0), vec2(48.0, 16.0));
         let resp = cx.ui.interact(vr, egui::Id::new(("lane-lvl", ln.name)), Sense::click_and_drag());
         let fp = &cx.p.gun.p[i];
         // a lane's level stays audible while dragged (−60 switches the stem off, which hides its lane)
@@ -683,7 +808,7 @@ fn lane(cx: &mut Cx, st: &mut Ui, view: &View, li: usize, y: f32, h: f32) {
         if aresp.drag_started() { drag_out(st, view, &(1..view.lanes.len()).collect::<Vec<_>>()); }
         cx.text(pos2(118.0, row), egui::Align2::RIGHT_CENTER, &format!("{:.1} pk", view.peak_db).replace('-', "−"), mono(9.0), Color32::from_rgb(0x4c, 0x4c, 0x50));
     } else {
-        cx.text(pos2(if lane_group(ln.name).is_some() { NAME_X } else { 50.0 }, y + h / 2.0 + 9.0), egui::Align2::LEFT_CENTER, &lvl, mono(10.0), lc);
+        cx.text(pos2(if lane_group(cx.eng(), ln.name).is_some() { NAME_X } else { 50.0 }, y + h / 2.0 + 9.0), egui::Align2::LEFT_CENTER, &lvl, mono(10.0), lc);
     }
     if let Some(slot) = crate::worker::sample_slot(ln.name) {
         let xr = Rect::from_center_size(pos2(LANE_X - 14.0, y + h / 2.0 - 7.0), vec2(16.0, 16.0));
@@ -698,7 +823,7 @@ fn lane(cx: &mut Cx, st: &mut Ui, view: &View, li: usize, y: f32, h: f32) {
             cx.set_val(S1_LVL + 10 * (slot - 1), -60.0);
         }
     }
-    if let Some(g) = lane_group(ln.name) {
+    if let Some(g) = lane_group(cx.eng(), ln.name) {
         let lr = Rect::from_center_size(pos2(25.0, y + h / 2.0 + 18.0), vec2(16.0, 16.0));
         let resp = cx.ui.interact(lr, egui::Id::new(("lock", ln.name)), Sense::click());
         tip(&resp, "lock: randomize and mutate leave this stem as it is");
@@ -713,7 +838,7 @@ fn lane(cx: &mut Cx, st: &mut Ui, view: &View, li: usize, y: f32, h: f32) {
             let tint = if on { Color32::from_rgb(0x2e, 0x2e, 0x32) } else if resp.hovered() { BRIGHT } else { Color32::from_rgb(0x55, 0x55, 0x5a) };
             die_icon(&pt, c, k == 0, tint);
             if resp.clicked() && !on {
-                let others: Vec<&'static str> = SPEC.iter().map(|s| s.group).filter(|&x| x != g).fold(Vec::new(), |mut v, x| { if !v.contains(&x) { v.push(x); } v });
+                let others: Vec<&'static str> = SPEC.iter().map(|s| s.group).filter(|&x| x != g && !(g == "e8_sub" && x == "e8_fm")).fold(Vec::new(), |mut v, x| { if !v.contains(&x) { v.push(x); } v });
                 reroll(cx, st, k == 0, &others, true);
             }
         }
@@ -812,8 +937,13 @@ fn lane(cx: &mut Cx, st: &mut Ui, view: &View, li: usize, y: f32, h: f32) {
 }
 
 /// The knob group a stem lane's lock holds.
-fn lane_group(name: &str) -> Option<&'static str> {
-    Some(match name { "sub" => "sub", "transient" => "tr", "body" => "body", "synth" => "synth", "spice" => "spice", "reverb" => "rev", _ => return None })
+fn lane_group(engine: usize, name: &str) -> Option<&'static str> {
+    Some(match (engine, name) {
+        (0, "sub") => "sub", (0, "transient") => "tr", (0, "body") => "body", (0, "synth") => "synth", (0, "spice") => "spice", (0, "reverb") => "rev",
+        (1, "hit") => "sn_hit", (1, "click") => "sn_click", (1, "tone") => "sn_tone", (1, "noise") => "sn_noise", (1, "metal") => "sn_metal", (1, "clap") => "sn_clap", (1, "room") => "sn_room",
+        (2, "sub") => "e8_sub", (2, "noise") => "e8_noise",
+        _ => return None,
+    })
 }
 
 fn lock_icon(pt: &egui::Painter, c: Pos2, on: bool, col: Color32) {
@@ -832,7 +962,7 @@ fn lock_icon(pt: &egui::Painter, c: Pos2, on: bool, col: Color32) {
 /// Tonal balance: the gun reference (grey) and this patch (orange), dB re their loudest band from +3 to
 /// −48, with the live output's bands filled underneath at the same scale.
 fn tonal_chart(cx: &mut Cx, st: &mut Ui, view: &View, r: Rect) {
-    use crate::analysis::{gun_target, third_oct, TOB_BANDS};
+    use crate::analysis::{target, third_oct, TOB_BANDS};
     let pt = cx.painter();
     let xs = |i: usize| r.left() + i as f32 / (TOB_BANDS - 1) as f32 * r.width();
     let ys = |db: f64| r.top() + ((3.0 - db.clamp(-48.0, 3.0)) / 51.0) as f32 * r.height();
@@ -855,7 +985,7 @@ fn tonal_chart(cx: &mut Cx, st: &mut Ui, view: &View, r: Rect) {
         pt.add(Shape::convex_polygon(q.to_vec(), Color32::from_white_alpha(14), Stroke::NONE));
     }
     let line = |vals: &[f64], col: Color32, w: f32| pt.add(Shape::line(vals.iter().enumerate().map(|(k, &v)| pos2(xs(k), ys(v))).collect(), Stroke::new(w, col)));
-    line(gun_target(), Color32::from_rgb(0x77, 0x77, 0x7a), 1.2);
+    if let Some(t) = target(cx.eng()) { line(t, Color32::from_rgb(0x77, 0x77, 0x7a), 1.2); }
     line(&view.tob, Color32::from_rgb(0xf2, 0x8a, 0x12), 1.6);
 }
 
@@ -941,6 +1071,7 @@ fn handle_tip(cx: &Cx, id: &str) -> Option<String> {
         "spice_delay" => SPICE_DELAY,
         "spice_len" => SPICE_LEN,
         _ => {
+            if let Some(i) = SPEC.iter().position(|s| s.id == id) { return Some(knob(i)); }
             if let Some(n) = id.strip_suffix("_start").and_then(crate::worker::sample_slot) { S1_LVL + 10 * (n - 1) + 3 }
             else if let Some(n) = id.strip_suffix("_len").and_then(crate::worker::sample_slot) { S1_LVL + 10 * (n - 1) + 4 }
             else if let Some(n) = id.strip_suffix("_fade").and_then(crate::worker::sample_slot) { return Some(format!("fade out {}", fmt_value(&SPEC[S1_LVL + 10 * (n - 1) + 5], cx.gun(S1_LVL + 10 * (n - 1) + 5)))); }
@@ -955,8 +1086,8 @@ fn handle_tip(cx: &Cx, id: &str) -> Option<String> {
 
 /// Hold marker: thin line over the lane with a square tab on top, dragged in time.
 /// A time marker with a tab that drags it (the reverb's size).
-fn hold_marker(cx: &mut Cx, id: &str, r: Rect, param: usize, label: &str) {
-    let ms = cx.gun(param);
+fn hold_marker(cx: &mut Cx, id: &str, r: Rect, param: usize, label: &str, tm: f64) {
+    let ms = cx.gun(param) * tm;
     let pt = cx.painter();
     if ms > view_end() {
         // past the view's end the marker is its label at the edge, dragged the same way
@@ -968,7 +1099,7 @@ fn hold_marker(cx: &mut Cx, id: &str, r: Rect, param: usize, label: &str) {
         if resp.hovered() || resp.dragged() { cx.ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
         if resp.dragged() {
             let dx = cx.ui.input(|i| i.pointer.delta().x);
-            if dx != 0.0 { cx.set_val(param, (ms + (dx / r.width()) as f64 * view_span()).clamp(SPEC[param].min, SPEC[param].max)); }
+            if dx != 0.0 { cx.set_val(param, ((ms + (dx / r.width()) as f64 * view_span()) / tm).clamp(SPEC[param].min, SPEC[param].max)); }
         }
         return;
     }
@@ -978,7 +1109,7 @@ fn hold_marker(cx: &mut Cx, id: &str, r: Rect, param: usize, label: &str) {
     let resp = cx.ui.interact(tab.expand(4.0), egui::Id::new(id), Sense::drag());
     pt.rect_filled(tab, CornerRadius::ZERO, BRIGHT);
     if resp.hovered() || resp.dragged() { cx.ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal); }
-    if resp.dragged() { if let Some(p) = resp.interact_pointer_pos() { cx.set_val(param, tms(r, p.x).clamp(SPEC[param].min, SPEC[param].max)); } }
+    if resp.dragged() { if let Some(p) = resp.interact_pointer_pos() { cx.set_val(param, (tms(r, p.x) / tm).clamp(SPEC[param].min, SPEC[param].max)); } }
 }
 
 fn curve(cx: &Cx, r: Rect, col: Color32, f: impl Fn(f64) -> f64) {
@@ -998,7 +1129,104 @@ fn lane_overlays(cx: &mut Cx, name: &str, r: Rect, col: Color32, spans_ms: Optio
     cx.ui.set_clip_rect(clip);
 }
 
+/// A level-over-time line drawn over a lane (dB scale, 0 dB at the top, -48 at the bottom), from `lin(ms)`.
+fn amp_line(cx: &Cx, r: Rect, lin: impl Fn(f64) -> f64) {
+    let pts: Vec<Pos2> = (0..=320).map(|i| { let ms = view_t0() + view_span() * i as f64 / 320.0; pos2(tx(r, ms), amp_y(r, 20.0 * lin(ms).max(1e-6).log10())) }).collect();
+    cx.painter().add(Shape::line(pts, Stroke::new(1.0, alpha(BRIGHT, 0.3))));
+}
+fn amp_y(r: Rect, db: f64) -> f32 { r.top() + 4.0 + ((-db.clamp(-48.0, 0.0)) / 48.0) as f32 * (r.height() - 8.0) }
+fn drag_ms(cx: &Cx, r: Rect) -> f64 { (cx.ui.input(|i| i.pointer.delta().x) / r.width()) as f64 * view_span() }
+
+/// A snare layer's envelope with a dot where its decay ends, dragged along time. `times` are att, hold, dec, gate as
+/// the knobs read; `tm` is the bus time scale they sound at.
+fn decay_curve(cx: &mut Cx, r: Rect, dec: usize, [att, hold, d, gate]: [f64; 4], tm: f64) {
+    let (a, h, de) = (att * tm, hold * tm, d * tm);
+    amp_line(cx, r, |ms| {
+        if ms < a { return ms / a; }
+        let t = if ms < a + h { 0.0 } else { (ms - a - h) / de };
+        (1.0 - gate) * (-6.9 * t).exp() + gate * if t >= 1.0 { 0.0 } else { (1.0 - t) * (1.0 - t) }
+    });
+    let end = a + h + de;
+    if end < view_t0() { return; }
+    if handle(cx, SPEC[dec].id, pos2(tx(r, end).min(r.right() - 4.0), amp_y(r, -48.0)), BRIGHT, true, (true, false)).is_some() {
+        let dx = drag_ms(cx, r) / tm;
+        if dx != 0.0 { cx.set_val(dec, (d + dx).clamp(SPEC[dec].min, SPEC[dec].max)); }
+    }
+}
+
+/// A dashed frequency line across a lane, with a square at `x` that drags it up and down.
+fn freq_line(cx: &mut Cx, r: Rect, param: usize, col: Color32, x: f32) {
+    let y = fy(r, cx.gun(param));
+    dashed(cx, pos2(r.left(), y), pos2(r.right(), y), col);
+    if let Some(p) = handle(cx, SPEC[param].id, pos2(x, y), col, false, (false, true)) { cx.set_val(param, yf(r, p.y).clamp(SPEC[param].min, SPEC[param].max)); }
+}
+
+/// A pitch dive: its curve, a square at the left for how far it drops, a circle on the curve for how fast.
+fn dive_handles(cx: &mut Cx, r: Rect, col: Color32, f0: f64, dive: usize, dive_ms: usize, st_per_oct: f64, ms: f64, f_of: impl Fn(f64) -> f64) {
+    curve(cx, r, col, f_of);
+    let d = cx.gun(dive);
+    if let Some(p) = handle(cx, SPEC[dive].id, pos2(r.left() + 1.0, fy(r, f0 * 2f64.powf(d / st_per_oct))), col, false, (false, true)) {
+        cx.set_val(dive, (st_per_oct * (yf(r, p.y) / f0).log2()).clamp(SPEC[dive].min, SPEC[dive].max));
+    }
+    let tau_y = fy(r, f0 * 2f64.powf(d / st_per_oct * (-1f64).exp()));
+    if let Some(p) = handle(cx, SPEC[dive_ms].id, pos2(tx(r, ms).min(r.right() - 4.0), tau_y), col, true, (true, false)) {
+        cx.set_val(dive_ms, (tms(r, p.x) * cx.gun(dive_ms) / ms).clamp(SPEC[dive_ms].min, SPEC[dive_ms].max));
+    }
+}
+
+fn snare_overlays(cx: &mut Cx, name: &str, r: Rect, col: Color32) {
+    let tm = cx.gun(SN_B_TIME);
+    match name {
+        "hit" => hold_marker(cx, "sn_h_len", r, SN_H_LEN, "length", 1.0),
+        "click" => hold_marker(cx, "sn_c_len", r, SN_C_LEN, "length", tm),
+        "room" => hold_marker(cx, "sn_r_size", r, SN_R_SIZE, "size", tm),
+        "tone" => {
+            let f0 = tearout_dsp::dsp::midi_hz(tearout_dsp::snare::shell_midi(cx.gun(NOTE), cx.gun(SN_T_OCT).round()) + cx.gun(SN_T_TUNE));
+            let (d, pt, c, ct) = (cx.gun(SN_T_PITCH) / 12.0, cx.gun(SN_T_PITCH_MS) * tm / 1000.0, cx.gun(SN_T_CLICK) / 12.0, cx.gun(SN_T_CLICK_MS) / 1000.0);
+            dive_handles(cx, r, col, f0, SN_T_PITCH, SN_T_PITCH_MS, 12.0, pt * 1000.0, |t| f0 * 2f64.powf(d * (-t / pt).exp() + c * (-t / ct).exp()));
+            let times = [cx.gun(SN_T_ATT), cx.gun(SN_T_HOLD), cx.gun(SN_T_DEC), cx.gun(SN_T_CURVE)];
+            decay_curve(cx, r, SN_T_DEC, times, tm);
+        }
+        "noise" => {
+            freq_line(cx, r, SN_N_HP, col, r.right() - 90.0);
+            freq_line(cx, r, SN_N_LP, col, r.right() - 60.0);
+            let times = [cx.gun(SN_N_ATT), cx.gun(SN_N_HOLD), cx.gun(SN_N_DEC), cx.gun(SN_N_CURVE)];
+            decay_curve(cx, r, SN_N_DEC, times, tm);
+        }
+        "metal" => { let times = [cx.gun(SN_M_ATT), 0.0, cx.gun(SN_M_DEC), 0.0]; decay_curve(cx, r, SN_M_DEC, times, tm); }
+        "clap" => { let times = [0.0, (cx.gun(SN_K_N).round() - 1.0) * cx.gun(SN_K_GAP), cx.gun(SN_K_DEC), 0.0]; decay_curve(cx, r, SN_K_DEC, times, tm); }
+        _ => {}
+    }
+}
+
+fn e808_overlays(cx: &mut Cx, name: &str, r: Rect, col: Color32) {
+    match name {
+        "sub" => {
+            let base = cx.gun(NOTE) + 12.0 * cx.gun(E8_S_OCT).round() + cx.gun(E8_S_TUNE);
+            let f0 = tearout_dsp::dsp::midi_hz(base);
+            let (d, td, dr, tr) = (cx.gun(E8_S_DIVE), cx.gun(E8_S_DIVE_MS) / 1000.0, cx.gun(E8_S_DRIFT), cx.gun(E8_S_DRIFT_MS) / 1000.0);
+            dive_handles(cx, r, col, f0, E8_S_DIVE, E8_S_DIVE_MS, 12.0, td * 1000.0, |t| tearout_dsp::dsp::midi_hz(base + d * (-t / td).exp() + dr * (-t / tr).exp()));
+            let (a, h, de, g, rl) = (cx.gun(E8_S_ATT).max(6.0), cx.gun(E8_S_ATT) + cx.gun(E8_S_HOLD), cx.gun(E8_S_DEC), cx.gun(E8_S_GATE), cx.gun(E8_S_REL));
+            amp_line(cx, r, |ms| {
+                let mut v = if ms < h { 1.0 } else { (-6.9 * (ms - h) / de).exp() };
+                if ms < a { v *= 0.5 - 0.5 * (std::f64::consts::PI * ms / a).cos(); }
+                if ms > g { let x = (ms - g) / rl; v *= if x >= 1.0 { 0.0 } else { 0.5 + 0.5 * (std::f64::consts::PI * x).cos() }; }
+                v
+            });
+            if handle(cx, SPEC[E8_S_GATE].id, pos2(tx(r, g).min(r.right() - 4.0), amp_y(r, -48.0)), BRIGHT, true, (true, false)).is_some() {
+                let dx = drag_ms(cx, r);
+                if dx != 0.0 { cx.set_val(E8_S_GATE, (g + dx).clamp(SPEC[E8_S_GATE].min, SPEC[E8_S_GATE].max)); }
+            }
+        }
+        "noise" => { let d = cx.gun(E8_N_DEC); decay_curve(cx, r, E8_N_DEC, [0.0, 0.0, d, 0.0], 1.0); }
+        _ => {}
+    }
+}
+
 fn overlays(cx: &mut Cx, name: &str, r: Rect, col: Color32, spans_ms: Option<(f64, f64)>) {
+    if crate::worker::sample_slot(name).is_none() {
+        match cx.eng() { 1 => return snare_overlays(cx, name, r, col), 2 => return e808_overlays(cx, name, r, col), _ => {} }
+    }
     let pt = cx.painter();
     let clip = pt.clip_rect();
     let _ = clip;
@@ -1044,7 +1272,7 @@ fn overlays(cx: &mut Cx, name: &str, r: Rect, col: Color32, spans_ms: Option<(f6
                 cx.set_val(BODY_MODE_F, yf(r, p.y).clamp(SPEC[BODY_MODE_F].min, SPEC[BODY_MODE_F].max));
             }
         }
-        "reverb" => hold_marker(cx, "rev_size", r, REV_SIZE, "size"),
+        "reverb" => hold_marker(cx, "rev_size", r, REV_SIZE, "size", 1.0),
         "spice" => {
             // the dots sit on the first and last bleeps; the start dot moves the layer (left of zero crops
             // into it), the end dot rescales the length so the last bleep lands under it and the first stays
@@ -1241,6 +1469,21 @@ fn value_field(cx: &mut Cx, st: &mut Ui, i: usize, at: Pos2, font: FontId, col: 
 
 /// The latest time any shown lane's handle sits at, ms.
 fn handle_reach(cx: &Cx, view: &View) -> f64 {
+    if cx.eng() != 0 {
+        let tm = cx.gun(SN_B_TIME);
+        let eng = cx.eng();
+        return view.lanes.iter().map(|ln| match (eng, ln.name) {
+            (1, "tone") => (cx.gun(SN_T_ATT) + cx.gun(SN_T_HOLD) + cx.gun(SN_T_DEC)) * tm,
+            (1, "noise") => (cx.gun(SN_N_ATT) + cx.gun(SN_N_HOLD) + cx.gun(SN_N_DEC)) * tm,
+            (1, "metal") => (cx.gun(SN_M_ATT) + cx.gun(SN_M_DEC)) * tm,
+            (1, "clap") => ((cx.gun(SN_K_N).round() - 1.0) * cx.gun(SN_K_GAP) + cx.gun(SN_K_DEC)) * tm,
+            (1, "room") => cx.gun(SN_R_SIZE) * tm,
+            (2, "sub") => cx.gun(E8_S_GATE),
+            (2, "noise") => cx.gun(E8_N_DEC),
+            (1, n) => crate::worker::sample_slot(n).map_or(0.0, |k| cx.gun(S1_LVL + 10 * (k - 1) + 4) + cx.gun(S1_LVL + 10 * (k - 1) + 5)),
+            _ => 0.0,
+        }).fold(0.0, f64::max);
+    }
     let env = |hold: usize, rel: usize, shape: usize| if cx.gun(shape).round() == 0.0 { cx.gun(hold) + cx.gun(rel) } else { cx.gun(hold) };
     view.lanes.iter().map(|ln| match ln.name {
         "sub" => env(SUB_HOLD, SUB_REL, SUB_SHAPE).max(cx.gun(SUB_TAU)),
@@ -1256,7 +1499,9 @@ fn handle_reach(cx: &Cx, view: &View) -> f64 {
 /// scrolling (or shift with the wheel) pans. It spans 20 ms up to the whole sound.
 fn time_window(cx: &mut Cx, st: &mut Ui, view: &View) {
     let lanes = Rect::from_min_max(pos2(LANE_X, LANES_TOP), pos2(W - 20.0, STRIP_TOP - 12.0));
-    let len = view.len_ms.max(handle_reach(cx, view) * 1.08).max(20.0);
+    // zoomed all the way out shows the whole sound, and any handle further out than that
+    let reach = handle_reach(cx, view);
+    let len = (if reach > view.len_ms { reach * 1.08 } else { view.len_ms }).max(20.0);
     // fully zoomed out stays fully zoomed out as the sound grows
     if (st.span - std::mem::replace(&mut st.full_span, len)).abs() < 1e-6 { st.span = len; }
     let hover = cx.ui.input(|i| i.pointer.hover_pos()).filter(|p| lanes.contains(*p));
@@ -1354,32 +1599,62 @@ const CORE: [(usize, &str, Color32); 12] = [
 ];
 
 /// Each stem's knobs for the strip under the lanes, when its lane is picked.
-fn lane_knobs(name: &str) -> Option<Vec<usize>> {
-    Some(match name {
-        "sub" => vec![SUB_LVL, SUB_TUNE, SUB_DIVE, SUB_TAU, SUB_K, SUB_SWELL, SUB_ATT, SUB_DEC, SUB_HOLD, SUB_REL, SUB_DRIVE, SUB_HARD],
-        "transient" => vec![TR_LVL, TR_COLOR, TR_HP, TR_LP, TR_CLICK, TR_ZAP, TR_STUTTER, TR_ATT, TR_DEC, TR_HOLD, TR_REL, TR_DRIVE],
-        "body" => vec![BODY_LVL, BODY_NOISE, BODY_MODES, BODY_COMB, BODY_FM, BODY_FLT_F0, BODY_FLT_F1, BODY_FLT_RES, BODY_DEC, BODY_HOLD, BODY_DRIVE, BODY_FOLD],
-        "synth" => vec![SYN_LVL, SYN_WAVE, SYN_OCT, SYN_VOICES, SYN_DETUNE, SYN_PITCH, SYN_FLT_F0, SYN_FLT_F1, SYN_FLT_RES, SYN_DEC, SYN_HOLD, SYN_DRIVE],
-        "spice" => (SPICE_LVL..SPICE_LVL + 8).collect(),
-        "reverb" => (REV_LVL..REV_LVL + 7).collect(),
-        n => { let k = crate::worker::sample_slot(n)?; (0..10).map(|j| S1_LVL + 10 * (k - 1) + j).collect() }
+fn lane_knobs(engine: usize, name: &str) -> Option<Vec<usize>> {
+    let group = |g: &str| -> Vec<usize> { (0..tearout_dsp::N).filter(|&i| SPEC[i].group == g).take(12).collect() };
+    Some(match (engine, name) {
+        (0, "sub") => vec![SUB_LVL, SUB_TUNE, SUB_DIVE, SUB_TAU, SUB_K, SUB_SWELL, SUB_ATT, SUB_DEC, SUB_HOLD, SUB_REL, SUB_DRIVE, SUB_HARD],
+        (0, "transient") => vec![TR_LVL, TR_COLOR, TR_HP, TR_LP, TR_CLICK, TR_ZAP, TR_STUTTER, TR_ATT, TR_DEC, TR_HOLD, TR_REL, TR_DRIVE],
+        (0, "body") => vec![BODY_LVL, BODY_NOISE, BODY_MODES, BODY_COMB, BODY_FM, BODY_FLT_F0, BODY_FLT_F1, BODY_FLT_RES, BODY_DEC, BODY_HOLD, BODY_DRIVE, BODY_FOLD],
+        (0, "synth") => vec![SYN_LVL, SYN_WAVE, SYN_OCT, SYN_VOICES, SYN_DETUNE, SYN_PITCH, SYN_FLT_F0, SYN_FLT_F1, SYN_FLT_RES, SYN_DEC, SYN_HOLD, SYN_DRIVE],
+        (0, "spice") => group("spice"),
+        (0, "reverb") => group("rev"),
+        (1, "hit") => group("sn_hit"),
+        (1, "click") => group("sn_click"),
+        (1, "tone") => vec![SN_T_LVL, SN_T_OCT, SN_T_TUNE, SN_T_WAVE, SN_T_ROUND, SN_T_PITCH, SN_T_PITCH_MS, SN_T_HOLD, SN_T_DEC, SN_T_PARTIALS, SN_T_DRIVE, SN_T_FOLD],
+        (1, "noise") => vec![SN_N_LVL, SN_N_TYPE, SN_N_HP, SN_N_LP, SN_N_PK_F, SN_N_PK_G, SN_N_RING, SN_N_ATT, SN_N_HOLD, SN_N_DEC, SN_N_DRIVE, SN_N_HARD],
+        (1, "metal") => group("sn_metal"),
+        (1, "clap") => group("sn_clap"),
+        (1, "room") => group("sn_room"),
+        (2, "sub") => vec![E8_S_LVL, E8_S_OCT, E8_S_TUNE, E8_S_DIVE, E8_S_DIVE_MS, E8_S_DRIFT, E8_S_DRIFT_MS, E8_S_ATT, E8_S_HOLD, E8_S_DEC, E8_S_GATE, E8_S_REL],
+        (2, "noise") => group("e8_noise"),
+        (_, n) => { let k = crate::worker::sample_slot(n)?; (0..10).map(|j| S1_LVL + 10 * (k - 1) + j).collect() }
     })
 }
+
+const HIT_C: Color32 = Color32::from_rgb(230, 159, 0);
+const CLICK_C: Color32 = Color32::from_rgb(240, 228, 66);
+const TONE_C: Color32 = SUB_C;
+const NOISE_C: Color32 = BODY_C;
+const METAL_C: Color32 = SYN_C;
+const CLAP_C: Color32 = Color32::from_rgb(150, 140, 240);
+
+const SNARE_CORE: [(usize, &str, Color32); 12] = [
+    (SN_T_LVL, "tone", TONE_C), (SN_T_DEC, "decay", TONE_C), (SN_T_PITCH, "drop", TONE_C), (SN_T_DRIVE, "drive", TONE_C),
+    (SN_N_LVL, "noise", NOISE_C), (SN_N_DEC, "decay", NOISE_C), (SN_N_HP, "highpass", NOISE_C), (SN_N_DRIVE, "drive", NOISE_C),
+    (SN_C_LVL, "click", CLICK_C), (SN_R_LVL, "room", REV_C), (SN_B_DRIVE, "bus drive", MST_C), (SN_B_HIGH, "air", MST_C),
+];
+const E808_CORE: [(usize, &str, Color32); 12] = [
+    (E8_S_TUNE, "tune", SUB_C), (E8_S_DIVE, "dive", SUB_C), (E8_S_DIVE_MS, "dive time", SUB_C), (E8_S_DEC, "decay", SUB_C), (E8_S_GATE, "length", SUB_C), (E8_F_AMT, "FM", SYN_C),
+    (E8_P_DRIVE, "drive", MST_C), (E8_P_TONE, "tone", MST_C), (E8_P_CLEAN, "clean sub", MST_C), (E8_P_OTT, "OTT", MST_C), (E8_P_LOW, "low", MST_C), (E8_P_CLIP, "clip", MST_C),
+];
 
 fn core_strip(cx: &mut Cx, st: &mut Ui) {
     strip_buttons(cx, st);
     let x0 = 118.0;
     let step = (W - 20.0 - x0) / CORE.len() as f32;
+    let engine = cx.eng();
+    let core: &[(usize, &str, Color32)] = match engine { 1 => &SNARE_CORE, 2 => &E808_CORE, _ => &CORE };
+    let dice_ranges = crate::worker::dice_table(engine).0;
     let dice = cx.p.dice.value();
     let amt = cx.p.dice_amt.value();
-    let picked = st.view.as_ref().and_then(|v| v.lanes.iter().find(|l| l.name == st.sel)).and_then(|ln| Some((lane_knobs(ln.name)?, rgb(ln.color))));
+    let picked = st.view.as_ref().and_then(|v| v.lanes.iter().find(|l| l.name == st.sel)).and_then(|ln| Some((lane_knobs(engine, ln.name)?, rgb(ln.color))));
     let knobs: Vec<(usize, &str, Color32)> = match &picked {
         Some((ids, col)) => ids.iter().map(|&i| (i, SPEC[i].label, *col)).collect(),
-        None => CORE.to_vec(),
+        None => core.to_vec(),
     };
     for (k, &(i, name, col)) in knobs.iter().enumerate() {
         let c = pos2(x0 + step * (k as f32 + 0.5), STRIP_TOP + 30.0);
-        let range = DICE.iter().find(|d| d.0 == i).map(|d| d.1 as f32 * amt * 2.0).filter(|_| dice);
+        let range = dice_ranges.iter().find(|d| d.0 == i).map(|d| d.1 as f32 * amt * 2.0).filter(|_| dice);
         if control(cx, (2, i), i, c, 15.0, col, range) { value_field(cx, st, i, pos2(c.x, c.y + 28.0), mono(10.0), TEXT); }
         cx.text(pos2(c.x, c.y + 42.0), egui::Align2::CENTER_CENTER, name, sans(10.0), Color32::from_rgb(0x7a, 0x7a, 0x7c));
     }
@@ -1399,6 +1674,28 @@ const SECTIONS: [(&str, &str, Color32, Option<usize>); 10] = [
     ("burst", "burst", MST_C, None),
 ];
 const COLS: [(usize, &[usize]); 7] = [(3, &[0]), (4, &[1]), (6, &[2]), (4, &[3]), (2, &[4, 5]), (3, &[6]), (3, &[8, 7, 9])];
+
+const SNARE_SECTIONS: [(&str, &str, Color32, Option<usize>); 10] = [
+    ("hit", "sn_hit", HIT_C, Some(SN_H_LVL)),
+    ("click", "sn_click", CLICK_C, Some(SN_C_LVL)),
+    ("tone", "sn_tone", TONE_C, Some(SN_T_LVL)),
+    ("noise", "sn_noise", NOISE_C, Some(SN_N_LVL)),
+    ("metal", "sn_metal", METAL_C, Some(SN_M_LVL)),
+    ("clap", "sn_clap", CLAP_C, Some(SN_K_LVL)),
+    ("room", "sn_room", REV_C, Some(SN_R_LVL)),
+    ("width", "sn_width", MST_C, None),
+    ("bus", "sn_bus", MST_C, None),
+    ("global", "global", MST_C, None),
+];
+const SNARE_COLS: [(usize, &[usize]); 6] = [(3, &[0, 1, 9]), (4, &[2]), (5, &[3]), (3, &[4, 5]), (2, &[6, 7]), (3, &[8])];
+const E808_SECTIONS: [(&str, &str, Color32, Option<usize>); 5] = [
+    ("sub", "e8_sub", SUB_C, None),
+    ("FM", "e8_fm", SYN_C, Some(E8_F_AMT)),
+    ("noise", "e8_noise", CLICK_C, Some(E8_N_LVL)),
+    ("post", "e8_post", MST_C, None),
+    ("global", "global", MST_C, None),
+];
+const E808_COLS: [(usize, &[usize]); 5] = [(4, &[0]), (3, &[1]), (3, &[2]), (4, &[3]), (2, &[4])];
 
 /// The signature in the knobs tab's lower left, with links to GitHub and X beside it.
 fn credit(cx: &mut Cx, st: &mut Ui) {
@@ -1433,30 +1730,32 @@ fn knobs_tab(cx: &mut Cx, st: &mut Ui) {
     credit(cx, st);
     let (kw, kh) = (35.0, 50.0);
     // sections spread across the width; faint rules sit in the gaps between them
-    let used: f32 = COLS.iter().map(|c| c.0 as f32 * kw).sum();
-    let gap = (W - 40.0 - used) / (COLS.len() - 1) as f32;
+    let engine = cx.eng();
+    let (sections, cols): (&[(&str, &str, Color32, Option<usize>)], &[(usize, &[usize])]) = match engine { 1 => (&SNARE_SECTIONS, &SNARE_COLS), 2 => (&E808_SECTIONS, &E808_COLS), _ => (&SECTIONS, &COLS) };
+    let used: f32 = cols.iter().map(|c| c.0 as f32 * kw).sum();
+    let gap = (W - 40.0 - used) / (cols.len() - 1) as f32;
     let mut x = 20.0;
-    for (ci, &(ncol, secs)) in COLS.iter().enumerate() {
+    for (ci, &(ncol, secs)) in cols.iter().enumerate() {
         if ci > 0 { let rx = x - gap / 2.0; cx.ui.painter().line_segment([pos2(rx, 54.0), pos2(rx, H - 44.0)], Stroke::new(1.0, Color32::from_rgb(0x1c, 0x1c, 0x1f))); }
         let mut y = 54.0;
         for &si in secs {
-            let (title, g, col, sw) = SECTIONS[si];
+            let (title, g, col, sw) = sections[si];
             let on = sw.map_or(true, |i| cx.p.gun.p[i].unmodulated_normalized_value() > 0.0005);
             let (tc, kc) = if on { (col, col) } else { (Color32::from_rgb(0x5c, 0x5c, 0x5e), Color32::from_rgb(0x4a, 0x4a, 0x4d)) };
             cx.text(pos2(x, y + 7.0), egui::Align2::LEFT_CENTER, title, semi(12.0), tc);
             // solo sits after the title, the switch at the section's right edge (or after solo where that's narrow)
             let solo_x = x + cx.text_w(title, semi(12.0)) + 14.0;
-            let power_x = (x + ncol as f32 * kw - 14.0).max(if crate::worker::lane_bit(title).is_some() { solo_x + 20.0 } else { 0.0 });
+            let power_x = (x + ncol as f32 * kw - 14.0).max(if crate::worker::lane_bit(engine, title).is_some() { solo_x + 20.0 } else { 0.0 });
             if let Some(i) = sw {
                 let br = Rect::from_center_size(pos2(power_x, y + 7.0), vec2(16.0, 16.0));
                 let resp = cx.ui.interact(br, egui::Id::new(("power", si)), Sense::click());
                 power_icon(cx, br.center(), if on { col } else { Color32::from_rgb(0x5c, 0x5c, 0x5e) }, on);
                 if resp.clicked() {
-                    if on { st.mem[si.min(7)] = cx.p.gun.p[i].unmodulated_normalized_value(); cx.set_norm(i, 0.0); } else { cx.set_norm(i, st.mem[si.min(7)].max(0.3)); }
+                    if on { st.mem[si.min(11)] = cx.p.gun.p[i].unmodulated_normalized_value(); cx.set_norm(i, 0.0); } else { cx.set_norm(i, st.mem[si.min(11)].max(0.3)); }
                 }
             }
             // solo, shared with the stems view
-            if let Some(bit) = crate::worker::lane_bit(title) {
+            if let Some(bit) = crate::worker::lane_bit(engine, title) {
                 let sr = Rect::from_center_size(pos2(solo_x, y + 7.0), vec2(16.0, 15.0));
                 let resp = cx.ui.interact(sr, egui::Id::new(("ksolo", si)), Sense::click());
                 tip(&resp, "solo");
@@ -1467,7 +1766,7 @@ fn knobs_tab(cx: &mut Cx, st: &mut Ui) {
                 if resp.clicked() { cx.sh.solo.fetch_xor(1 << bit, Ordering::Relaxed); }
             }
             y += 20.0;
-            let ids: Vec<usize> = (0..SPEC.len()).filter(|&i| SPEC[i].group == g).collect();
+            let ids: Vec<usize> = (0..SPEC.len()).filter(|&i| SPEC[i].group == g && !(engine == 2 && i == LEN)).collect();
             for (k, &i) in ids.iter().enumerate() {
                 let (c, r) = (k % ncol, k / ncol);
                 let center = pos2(x + kw * (c as f32 + 0.5), y + r as f32 * kh + 14.0);
@@ -1492,7 +1791,7 @@ fn knobs_tab(cx: &mut Cx, st: &mut Ui) {
                 }
             }
             let mut count = ids.len();
-            if g == "burst" || g == "master" {
+            if matches!(g, "burst" | "master" | "sn_bus" | "e8_post") {
                 let (c, r) = (count % ncol, count / ncol);
                 let center = pos2(x + kw * (c as f32 + 0.5), y + r as f32 * kh + 14.0);
                 let (text, on, label) = if g == "burst" {
@@ -1552,6 +1851,7 @@ fn drag_out(st: &Ui, view: &View, lanes: &[usize]) {
     let paths: Vec<_> = lanes
         .iter()
         .filter_map(|&i| view.lanes.get(i))
+        .filter(|ln| ln.level_db > -59.0)
         .filter_map(|ln| crate::export::lane_file(&preset, ln.name, &note_name(view.p.0[NOTE]), view.patch, &ln.l, &ln.r, sr).map_err(|e| nih_log!("export failed: {e}")).ok())
         .collect();
     if paths.is_empty() { return; }
@@ -1573,15 +1873,16 @@ fn drag_out(st: &Ui, view: &View, lanes: &[usize]) {
 /// under the pointer, or the loaded preset's to begin with, lists its presets beside it.
 fn preset_menu(cx: &mut Cx, st: &mut Ui) {
     let presets = st.list.clone();
+    let engine = cx.eng();
     let row = 22.0;
     let foot = 30.0;
     let folders = [("factory", false), ("user", true)];
-    let main = Rect::from_min_size(pos2(12.0, 40.0), vec2(170.0, folders.len() as f32 * row + 8.0 + foot));
+    let main = Rect::from_min_size(pos2(st.preset_rect.left().max(12.0), 40.0), vec2(170.0, folders.len() as f32 * row + 8.0 + foot));
     let ctx = cx.ui.ctx().clone();
     let open_id = egui::Id::new("preset-folder");
-    let mut open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or_else(|| presets.get(st.preset).is_some_and(|p| p.user));
+    let mut open = ctx.data(|d| d.get_temp::<bool>(open_id)).unwrap_or_else(|| presets.get(st.preset).is_some_and(|p| p.user && p.engine == engine));
     let listed = open;
-    let in_open: Vec<(usize, &crate::presets::Entry)> = presets.iter().enumerate().filter(|(_, p)| p.user == open).collect();
+    let in_open: Vec<(usize, &crate::presets::Entry)> = presets.iter().enumerate().filter(|(_, p)| p.user == open && p.engine == engine).collect();
     let fly_h = (in_open.len().max(1) as f32 * row + 8.0).min(H - 60.0);
     let fly = Rect::from_min_size(pos2(main.right() + 4.0, main.top()), vec2(220.0, fly_h));
     let panel = |pt: &egui::Painter, r: Rect| {
@@ -1598,7 +1899,7 @@ fn preset_menu(cx: &mut Cx, st: &mut Ui) {
         for (k, &(name, user)) in folders.iter().enumerate() {
             let r = Rect::from_min_size(pos2(main.left(), main.top() + 4.0 + k as f32 * row), vec2(main.width(), row));
             let resp = ui.interact(r, egui::Id::new(("preset-folder-row", k)), Sense::click());
-            let has = presets.iter().any(|p| p.user == user);
+            let has = presets.iter().any(|p| p.user == user && p.engine == engine);
             if has && (resp.hovered() || resp.clicked()) { open = user; }
             let lit = open == user && has;
             if lit { pt.rect_filled(r.shrink2(vec2(4.0, 1.0)), CornerRadius::same(3), Color32::from_rgb(0x2e, 0x2e, 0x31)); }
@@ -1654,7 +1955,7 @@ fn preset_menu(cx: &mut Cx, st: &mut Ui) {
     if let Some(name) = delete { let _ = crate::presets::delete(&name); st.list = crate::presets::list(); st.preset = st.preset.min(st.list.len().saturating_sub(1)); }
     let at = ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default();
     if let Some(i) = pick { load_preset(cx, st, i); st.presets_open = false; }
-    else if ctx.input(|i| i.pointer.any_pressed()) && !mresp.response.rect.contains(at) && !fly_rect.contains(at) && !Rect::from_min_size(pos2(12.0, 8.0), vec2(200.0, 24.0)).contains(at) {
+    else if ctx.input(|i| i.pointer.any_pressed()) && !mresp.response.rect.contains(at) && !fly_rect.contains(at) && !st.preset_rect.contains(at) {
         st.presets_open = false;
     }
     if !st.presets_open { ctx.data_mut(|d| d.remove::<bool>(open_id)); }
@@ -1744,5 +2045,6 @@ fn die_icon(pt: &egui::Painter, c: Pos2, five: bool, col: Color32) {
 }
 
 fn same(a: &tearout_dsp::Params, b: &tearout_dsp::Params) -> bool {
-    (0..tearout_dsp::N).all(|i| (to_norm(&SPEC[i], a.0[i]) - to_norm(&SPEC[i], b.0[i])).abs() < 1e-4)
+    let e = crate::presets::engine_of(a);
+    e == crate::presets::engine_of(b) && (0..tearout_dsp::N).filter(|&i| crate::presets::in_engine(i, e)).all(|i| (to_norm(&SPEC[i], a.0[i]) - to_norm(&SPEC[i], b.0[i])).abs() < 1e-4)
 }

@@ -1,4 +1,4 @@
-// One-line hover tips for the gun knobs, by spec id.
+// One-line hover tips for the knobs, by spec id.
 pub fn tip(id: &str) -> Option<&'static str> {
     Some(match id {
         // global
@@ -196,6 +196,152 @@ pub fn tip(id: &str) -> Option<&'static str> {
         "b_drift" => "pitch change per shot in semitones; sign sets the direction",
         "b_jitter" => "random per-shot nudges to dive, filter, metal and FM; 0 is identical",
         "b_gate" => "fraction of the interval each shot plays before it's cut",
+
+        // engine
+        "engine" => "which instrument this is: gun, snare or 808",
+
+        // snare
+        "sn_t_lvl" | "sn_c_lvl" | "sn_n_lvl" | "sn_m_lvl" | "sn_k_lvl" => {
+            "layer level in dB; -60 is off"
+        }
+        "sn_t_delay" | "sn_c_delay" | "sn_n_delay" | "sn_m_delay" | "sn_k_delay" => {
+            "start this layer later by this many ms to stagger the layers"
+        }
+        "sn_c_drive" | "sn_n_drive" | "sn_m_drive" | "sn_k_drive" => "saturation on this layer in dB",
+        "sn_t_hold" | "sn_n_hold" => "ms at full level before the decay starts",
+        "sn_t_dec" | "sn_n_dec" => "time to -60 dB in ms, counted from the end of hold",
+        "sn_t_curve" | "sn_n_curve" => {
+            "decay shape: 0 exponential, 1 squared ramp that ends at the decay time"
+        }
+        "sn_t_fold" | "sn_n_fold" => "sine wavefolding blended into the clipper; 0 is off",
+
+        "sn_t_oct" => "shell register; each octave runs E to D#, so the note wraps at E",
+        "sn_t_tune" => "shell pitch offset from the note in semitones",
+        "sn_t_wave" => "oscillator: sine, triangle, saw or square",
+        "sn_t_round" => "adds 3rd and 5th harmonics, pushing toward a rounded square; 0 is off",
+        "sn_t_even" => "adds 2nd and 4th harmonics; 0 is off",
+        "sn_t_pitch" => "semitones above pitch the shell starts at; negative starts below; 0 is off",
+        "sn_t_pitch_ms" => "pitch drop time constant in ms",
+        "sn_t_click" => "extra fast pitch spike at the onset in semitones; 0 is off",
+        "sn_t_click_ms" => "pitch spike time constant in ms",
+        "sn_t_att" => "attack time in ms; 0 starts at full level",
+        "sn_t_partials" => "inharmonic shell partials on top of the tone, in dB; -60 is off",
+        "sn_t_fm" => "phase-mod depth, follows the amp envelope; 0 is off",
+        "sn_t_fm_ratio" => "modulator pitch as a multiple of the tone; non-integers clang",
+        "sn_t_grit" => "multiplies the tone by noise for a gritty buzz; 0 is off",
+        "sn_t_drive" => "clips the oscillator before the envelope, flat-topping it, in dB",
+        "sn_t_drive_env" => "how far drive follows the envelope down; 0 is constant, 1 fades to clean",
+
+        "sn_h_lvl" => "level in dB against the clipped body's peak, added after the bus clipper; -60 is off",
+        "sn_h_color" => "negative lowpasses darker, positive highpasses brighter; 0 is flat",
+        "sn_h_len" => "ms the full-level noise burst holds before a fast fall",
+        "sn_h_drive" => "tanh saturation on the burst in dB; squares it up at the same peak",
+
+        "sn_c_type" => "pitched click, random bleeps, saw zap, noise burst, or double-burst snap",
+        "sn_c_f" => "click pitch or center freq in Hz; bleeps scatter around it",
+        "sn_c_len" => "click time scale in ms; it lasts about 3 to 4x this",
+        "sn_c_n" => "number of bleeps; bleeps type only",
+        "sn_c_spread" => "random pitch range of the bleeps in octaves, centered on freq",
+
+        "sn_n_type" => "white, pink, geiger clicks, crackle, 4-bit crushed, NES-style digital, ring mod",
+        "sn_n_rate" => "events per second or clock in Hz; geiger, crackle, crushed and digital only",
+        "sn_n_hp" => "steep highpass on the noise in Hz; keeps the wash above the shell",
+        "sn_n_lp" => "lowpass on the noise in Hz; also where the close sweep starts",
+        "sn_n_close" => "how far the lowpass sweeps shut, down to 8% of its freq; 0 is off",
+        "sn_n_close_ms" => "time constant of the lowpass close in ms",
+        "sn_n_pk_f" => "center of the noise peak EQ in Hz; also the ring-mod freq of the ring type",
+        "sn_n_pk_g" => "peak EQ boost in dB; 0 is off",
+        "sn_n_att" => "noise fade-in in ms; 0 starts at full level",
+        "sn_n_flutter" => "blends in a second envelope peak for a two-burst wash; 0 is off",
+        "sn_n_flutter_ms" => "ms between the first peak and the flutter peak",
+        "sn_n_ring" => "peak boost in dB tuned to the note at 600-1200 Hz, plus its octave; 0 is off",
+        "sn_n_ring_st" => "semitones added to the note for the ring pitch; wraps within 600-1200 Hz",
+        "sn_n_ring_q" => "width of the ring peak; higher is narrower and more pitched",
+        "sn_n_rattle" => "slow random level wobble, like snare wires buzzing; 0 is off",
+        "sn_n_rattle_f" => "how often the rattle picks a new random level, in Hz",
+        "sn_n_hard" => "noise clip shape: 0 smooth tanh, 1 hard clip",
+        "sn_n_width" => "stereo spread from a second noise pass; 0 is mono",
+
+        "sn_m_type" => "modal shell partials, comb ping, unison saws, 808 squares, or bell partials",
+        "sn_m_oct" => "ring register: the note's pitch class in this octave, wrapping at C",
+        "sn_m_tune" => "ring pitch offset from the note in semitones",
+        "sn_m_spread" => "partials harmonic to clangy; unison detune; comb less damped; 808 shifts pitch ±10%",
+        "sn_m_att" => "fade-in on the ring in ms, before the drive; 0 is off",
+        "sn_m_dec" => "ring time to -60 dB in ms",
+        "sn_m_bright" => "higher is brighter: upper partial level, comb damping or filter, by type",
+        "sn_m_width" => "stereo from a second, slightly detuned ring; 0 is mono",
+
+        "sn_k_n" => "number of clap bursts; the last one carries the tail",
+        "sn_k_gap" => "ms between clap bursts, spaced slightly unevenly",
+        "sn_k_f" => "bandpass center of the clap in Hz",
+        "sn_k_q" => "bandpass width; higher is narrower and more pitched",
+        "sn_k_dec" => "last burst's time to -60 dB in ms",
+
+        "sn_w_amt" => "stereo spread of the tail from an allpassed copy; 0 is mono",
+        "sn_w_fade" => "ms the width takes to open up after the hit",
+        "sn_w_hp" => "width is only added above this freq in Hz, keeping the lows centered",
+
+        "sn_r_lvl" => "room return in dB relative to the dry snare; -60 is off",
+        "sn_r_type" => "IR: plate, metal partials, whip chirp, spring, room",
+        "sn_r_size" => "room decay time (to -60 dB) in ms",
+        "sn_r_char" => "IR flavor: darkening, density, or chirp spacing depending on IR",
+        "sn_r_tone" => "room brightness ceiling in Hz",
+        "sn_r_hp" => "steep highpass on the room return in Hz",
+
+        "sn_b_time" => "multiplies the snare's envelope, sweep and room times; 1 is as set",
+        "sn_b_hp" => "steep highpass on the whole snare in Hz",
+        "sn_b_low" => "peak EQ at 220 Hz in dB",
+        "sn_b_mid_f" => "center of the mid EQ in Hz",
+        "sn_b_mid" => "peak EQ boost or cut at mid freq in dB",
+        "sn_b_whip" => "peak EQ boost in dB that glides from whip-from to whip-to; 0 is off",
+        "sn_b_whip_f0" => "where the whip peak starts in Hz",
+        "sn_b_whip_f1" => "where the whip peak settles in Hz",
+        "sn_b_whip_ms" => "whip glide time constant in ms",
+        "sn_b_dip" => "ducks the level from 3 to 12 ms for a snappier hit; 0 is off",
+        "sn_b_high" => "high shelf at 5 kHz in dB",
+        "sn_b_ott" => "3-band OTT compression depth; 0 is off",
+        "sn_b_drive" => "clipper drive on the snare in dB; the hit layer lands after it",
+        "sn_b_hard" => "bus clip shape: 0 smooth tanh, 1 hard clip",
+        "sn_b_snap" => "transient boost in dB before the clipper; 0 is off",
+
+        // 808
+        "e8_s_lvl" => "sub balance against the noise in dB; the output is normalized to full level",
+        "e8_s_oct" => "octaves up or down from the note",
+        "e8_s_tune" => "sub pitch offset from the note in semitones",
+        "e8_s_dive" => "semitones above the note the sub starts at before diving down; 0 is off",
+        "e8_s_dive_ms" => "fast dive time constant in ms",
+        "e8_s_drift" => "semitones above the note for the slow settle onto the root; 0 is off",
+        "e8_s_drift_ms" => "slow settle time constant in ms",
+        "e8_s_shape" => "blends the sine toward a triangle; 0 is pure sine",
+        "e8_s_att" => "attack time in ms; opens over at least 6 ms so the hit never clicks",
+        "e8_s_hold" => "ms at full level before the decay starts",
+        "e8_s_dec" => "time to -60 dB in ms after hold; length can cut it off first",
+        "e8_s_gate" => "gate: the note is cut this many ms from the start, then fades over release",
+        "e8_s_rel" => "fade-out in ms after the length gate; short is a hard chop",
+
+        "e8_f_amt" => "FM depth on the sub, adding harmonics; 0 is off",
+        "e8_f_ratio" => "modulator pitch as a multiple of the sub; non-integers clang",
+        "e8_f_dec" => "time constant for the FM depth to fall to sustain, in ms",
+        "e8_f_sustain" => "fraction of the FM depth that stays after the decay; 0 dies away fully",
+        "e8_f_fb" => "modulator self-feedback for a rougher edge; 0 is off",
+
+        "e8_n_lvl" => "noise level in dB against the sub; -60 is off",
+        "e8_n_hp" => "steep highpass on the noise in Hz",
+        "e8_n_dec" => "noise decay time constant in ms",
+        "e8_n_click" => "extra fast pitch spike on the sub in semitones; 0 is off",
+        "e8_n_click_ms" => "pitch spike time constant in ms",
+
+        "e8_p_drive" => "saturation in dB; the signal is peak-normalized first, so level won't change it",
+        "e8_p_drive_fall" => "gritty attack, cleaner tail: backs the drive off over about 250 ms; 0 is off",
+        "e8_p_type" => "saturation: smooth tanh, hard clip, sine fold, or asymmetric tube",
+        "e8_p_tone" => "lowpass after the saturation in Hz; 20k is off",
+        "e8_p_clean" => "blends the undistorted low end back below the crossover; 0 is off",
+        "e8_p_xover" => "below this freq in Hz the clean sub blends in",
+        "e8_p_ott" => "3-band OTT compression depth; 0 is off",
+        "e8_p_low" => "low shelf at 80 Hz in dB",
+        "e8_p_mid" => "peak EQ boost or cut at mid freq in dB",
+        "e8_p_mid_f" => "center of the mid EQ in Hz",
+        "e8_p_clip" => "final soft clip drive in dB; 0 is off",
 
         _ => return None,
     })

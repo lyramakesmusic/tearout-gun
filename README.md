@@ -6,7 +6,7 @@ A browser synth for tearout guns, snares, chugs and pings. Everything renders of
 
 **[Open it in web](https://lyramakesmusic.github.io/tearout-gun/)**
 
-**[Download it as vst3](https://github.com/lyramakesmusic/tearout-gun/releases/tag/v0.2.0-beta)**
+**[Download it as vst3](https://github.com/lyramakesmusic/tearout-gun/releases/tag/v0.3.0-beta)**
 
 ## Using it
 
@@ -31,7 +31,7 @@ The snare fit starts from an inverse model (`fit/train_inv2.py`, run in the brow
 
 ## Tearout Farm (plugin)
 
-Tearout Farm is the gun engine as a VST3/CLAP instrument (and a standalone app), in Rust (`rust/`). Notes play the patch at their pitch; the editor shows each layer's stem as a spectrogram with its waveform, and any stem drags into the DAW as a WAV. It shares the web app's presets and its fitted randomize and mutate; saved presets and dragged-out stems live in the Tearout Farm folder (Application Support / %APPDATA% / ~/.local/share), which the preset menu shows and can change.
+Tearout Farm is the gun, snare and 808 engines as a VST3/CLAP instrument (and a standalone app), in Rust (`rust/`), with a dropdown for the engine. Notes play the patch at their pitch; the editor shows each layer's stem as a spectrogram with its waveform, and any stem drags into the DAW as a WAV. It shares the web app's fitted recipes, randomize and mutate; saved presets and dragged-out stems live in the Tearout Farm folder (Application Support / %APPDATA% / ~/.local/share), which the preset menu shows and can change.
 
 ### Building
 

@@ -3174,7 +3174,7 @@ version = "0.1.0"
 
 [[package]]
 name = "tearout-plug"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "block",
  "cocoa",
@@ -3186,6 +3186,7 @@ dependencies = [
  "objc",
  "raw-window-handle 0.6.2",
  "rfd",
+ "serde",
  "serde_json",
  "symphonia",
  "tearout-dsp",

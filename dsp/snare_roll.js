@@ -6,7 +6,7 @@ const pick = (r, a) => a[Math.floor(r() * a.length)];
 
 const OFF = { sn_m_lvl: -60, sn_k_lvl: -60 };
 // common to every family: noise peaks 5–25 ms after the hit, with a 1–2 kHz formant
-const COMMON = { sn_n_att: [5, 25], sn_n_pk_f: [1000, 2200], sn_n_pk_g: [2, 8], sn_t_click: [30, 48], sn_t_click_ms: [1.5, 5] };
+export const COMMON = { sn_n_att: [5, 25], sn_n_pk_f: [1000, 2200], sn_n_pk_g: [2, 8], sn_t_click: [30, 48], sn_t_click_ms: [1.5, 5] };
 // families from the tutorial survey (research/yt_snares/SYNTHESIS.md §3, §5)
 export const SNARE_FLAVORS = {
   brostep: { // flat-topped clipped body ~200–230 Hz, noise tail, long high-passed room
@@ -67,7 +67,7 @@ export const FLUTE = {
     sn_r_lvl: [-22, -12], sn_r_size: [300, 900], sn_r_hp: [600, 1500], sn_w_amt: [0.3, 0.7], sn_b_ott: [0.2, 0.5], sn_b_drive: [0, 6], sn_b_snap: [0, 2], sn_b_high: [0, 4] },
 };
 // small chances of extra layers on any flavor
-const EXTRAS = [
+export const EXTRAS = [
   { prob: 0.15, vary: { sn_m_lvl: [-14, -6], sn_m_type: [0, 4], sn_m_oct: [5, 6], sn_m_dec: [80, 300], sn_m_delay: [2, 20] } },
   { prob: 0.25, vary: { sn_n_type: [2, 6], sn_n_rate: [200, 8000] } },
   { prob: 0.3, set: { sn_c_type: 1 }, vary: { sn_c_n: [2, 8], sn_c_spread: [0.5, 2.5], sn_c_len: [2, 10] } },

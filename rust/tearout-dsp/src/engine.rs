@@ -24,6 +24,10 @@ pub struct Engine {
     crunch_memo: Option<(u64, Option<Stereo>)>,
     // convolved, filtered send (un-scaled) with its RMS and the send's RMS
     rev_memo: Option<(u64, Option<(Buf, Buf, f64, f64)>)>,
+    snare_memo: crate::snare::Memo,
+    // the full mix's bus gains, which muted renders and stems reuse
+    snare_gains: Option<(u64, crate::snare::Gains)>,
+    e808_gains: Option<(u64, crate::e808::Gains)>,
 }
 
 // layer slots: sub, tr, body, synth, spice, smp1..3, with the SPEC group each reads (besides global and burst)
@@ -159,12 +163,64 @@ impl Engine {
         q
     }
 
-    /// Renders a patch: stereo at 48 kHz, with a 1 ms fade-in and a 10 ms raised-cosine fade-out.
+    // x convolved with the IR's left channel on both sides of the FFT, the snare room's mono IR
+    fn conv_mono(&mut self, s: &IrSpec, x: &[f32], out_len: usize, sr: f64) -> (Buf, Buf) {
+        let key = s.key(sr);
+        if self.irs.len() > 512 { self.irs.clear(); self.specs.clear(); }
+        let h = self.irs.entry(key.clone()).or_insert_with(|| Arc::new(make_ir(s, sr))).clone();
+        let n = conv_size(x.len(), h.0.len());
+        let spec = self.specs.entry((key + "|mono", n)).or_insert_with(|| Arc::new(ir_spectrum(&h.0, &h.0, n))).clone();
+        convolve_spec(x, &spec, out_len)
+    }
+
+    fn render_snare(&mut self, p: &Params, sr: f64) -> (Buf, Buf) {
+        let silent = p[SILENT] as u32;
+        let mut memo = std::mem::take(&mut self.snare_memo);
+        let samples = std::mem::take(&mut self.samples);
+        let fixed = if silent == 0 { None } else {
+            let mut full = p.clone();
+            full[SILENT] = 0.0;
+            let k = key_of(&full, &["global", "sn_hit", "sn_click", "sn_tone", "sn_noise", "sn_metal", "sn_clap", "sn_room", "sn_width", "sn_bus", "sample1", "sample2", "sample3"], &self.sample_ver);
+            match self.snare_gains {
+                Some((m, g)) if m == k => Some(g),
+                _ => {
+                    let (.., g) = crate::snare::render(&full, &samples, &mut memo, 0, None, &mut |s, x, n| self.conv_mono(s, x, n, sr));
+                    self.snare_gains = Some((k, g));
+                    Some(g)
+                }
+            }
+        };
+        let (l, r, _) = crate::snare::render(p, &samples, &mut memo, silent, fixed, &mut |s, x, n| self.conv_mono(s, x, n, sr));
+        self.snare_memo = memo;
+        self.samples = samples;
+        (l, r)
+    }
+
+    fn render_808(&mut self, p: &Params) -> (Buf, Buf) {
+        let silent = p[SILENT] as u32;
+        let fixed = if silent == 0 { None } else {
+            let k = key_of(p, &["global", "e8_sub", "e8_fm", "e8_noise", "e8_post"], &[]);
+            match self.e808_gains {
+                Some((m, g)) if m == k => Some(g),
+                _ => {
+                    let (.., g) = crate::e808::render(p, 0, None);
+                    self.e808_gains = Some((k, g));
+                    Some(g)
+                }
+            }
+        };
+        let (l, r, _) = crate::e808::render(p, silent, fixed);
+        (l, r)
+    }
+
+    /// Renders a patch: stereo at 48 kHz, with a fade-in (0.15 ms for snares, so the hit keeps its edge; 1 ms
+    /// otherwise) and a 10 ms raised-cosine fade-out. A snare or 808 leaves out the lanes set in its `SILENT` mask.
     pub fn render(&mut self, p: &Params) -> Out {
         let sr = crate::SR;
-        let (mut l, mut r) = self.render_raw(p, sr);
+        let eng = js_round(p[ENGINE]) as i64;
+        let (mut l, mut r) = match eng { 1 => self.render_snare(p, sr), 2 => self.render_808(p), _ => self.render_raw(p, sr) };
         let n = l.len();
-        let a = n.min((0.001 * sr).floor() as usize);
+        let a = n.min((if eng == 1 { 0.00015 } else { 0.001 } * sr).floor() as usize);
         let f = n.min((0.01 * sr).floor() as usize);
         for i in 0..a { let g = i as f64 / a as f64; l[i] = (l[i] as f64 * g) as f32; r[i] = (r[i] as f64 * g) as f32; }
         for i in 0..f {

@@ -170,7 +170,7 @@ pub fn crunch(l: &mut [f32], r: &mut [f32], p: &Params, sr: f64, conv: &mut dyn 
 }
 
 // transient shaper: boost where a fast envelope runs ahead of a slow one
-fn snap(l: &mut [f32], r: &mut [f32], amt_db: f64, sr: f64) {
+pub fn snap(l: &mut [f32], r: &mut [f32], amt_db: f64, sr: f64) {
     if amt_db < 0.05 { return; }
     let m: Buf = (0..l.len()).map(|i| (0.5 * ((l[i] as f64).abs() + (r[i] as f64).abs())) as f32).collect();
     let (fast, slow) = (env_follow(&m, sr, 0.3, 25.0), env_follow(&m, sr, 12.0, 90.0));

@@ -121,8 +121,30 @@ pub struct Shared {
     pub trace: (crossbeam_channel::Sender<Trace>, crossbeam_channel::Receiver<Trace>),
 }
 
-/// Mute/solo bit of a stem lane: the layers in [`LAYERS`] order, then reverb.
-pub fn lane_bit(name: &str) -> Option<u32> {
+/// Snare and 808 lanes: name, level knob, color, and the bit of the engine's `SILENT` mask.
+const SNARE_LANES: [(&str, usize, [u8; 3], u32); 10] = {
+    use tearout_dsp::snare::*;
+    [
+        ("hit", SN_H_LVL, [230, 159, 0], HIT),
+        ("click", SN_C_LVL, [240, 228, 66], CLICK),
+        ("tone", SN_T_LVL, [86, 180, 233], TONE),
+        ("noise", SN_N_LVL, [63, 199, 154], NOISE),
+        ("metal", SN_M_LVL, [204, 121, 167], METAL),
+        ("clap", SN_K_LVL, [150, 140, 240], CLAP),
+        ("sample 1", S1_LVL, [213, 94, 0], SMP),
+        ("sample 2", S1_LVL + 10, [0, 158, 115], SMP + 1),
+        ("sample 3", S1_LVL + 20, [176, 196, 222], SMP + 2),
+        ("room", SN_R_LVL, REV_COLOR, ROOM),
+    ]
+};
+const E808_LANES: [(&str, usize, [u8; 3], u32); 2] = [("sub", E8_S_LVL, [86, 180, 233], tearout_dsp::e808::SUB), ("noise", E8_N_LVL, [240, 228, 66], tearout_dsp::e808::NOISE)];
+
+/// The lanes of a snare or 808; a gun's are [`LAYERS`] and its reverb.
+pub fn engine_lanes(engine: usize) -> &'static [(&'static str, usize, [u8; 3], u32)] { match engine { 1 => &SNARE_LANES, 2 => &E808_LANES, _ => &[] } }
+
+/// Mute/solo bit of a stem lane: a gun's layers in [`LAYERS`] order, then reverb; a snare or 808's `SILENT` bit.
+pub fn lane_bit(engine: usize, name: &str) -> Option<u32> {
+    if engine != 0 { return engine_lanes(engine).iter().find(|l| l.0 == name).map(|l| l.3); }
     LAYERS.iter().position(|l| l.0 == name).map(|k| k as u32).or((name == "reverb").then_some(LAYERS.len() as u32))
 }
 
@@ -133,6 +155,13 @@ fn lane_level(bit: u32) -> usize { LAYERS.get(bit as usize).map_or(REV_LVL, |l| 
 pub fn patch(params: &PlugParams, sh: &Shared) -> Params {
     let mut p = full_patch(params, sh);
     let (mute, solo) = (sh.mute.load(Ordering::Relaxed), sh.solo.load(Ordering::Relaxed));
+    let engine = crate::presets::engine_of(&p);
+    if engine != 0 {
+        // the kit keeps the full mix's bus gains, so a muted or soloed lane sounds as it does in the mix
+        let off = |bit: u32| mute & (1 << bit) != 0 || (solo != 0 && solo & (1 << bit) == 0);
+        p.0[SILENT] = engine_lanes(engine).iter().filter(|l| off(l.3)).fold(0u32, |a, l| a | (1 << l.3)) as f64;
+        return p;
+    }
     for bit in 0..=LAYERS.len() as u32 {
         if mute & (1 << bit) != 0 || (solo != 0 && solo & (1 << bit) == 0) { p.0[lane_level(bit)] = -60.0; }
     }
@@ -142,6 +171,8 @@ pub fn patch(params: &PlugParams, sh: &Shared) -> Params {
 /// The patch with every lane sounding.
 pub fn full_patch(params: &PlugParams, sh: &Shared) -> Params {
     let mut p = params.gun.snapshot();
+    p.0[SILENT] = 0.0;
+    if crate::presets::engine_of(&p) != 0 { return p; }
     let beats = crate::params::GRID[(params.shots_grid.value().round() as usize).min(crate::params::GRID.len() - 1)].0;
     grid_interval(&mut p, beats, f64::from_bits(sh.tempo.load(Ordering::Relaxed)));
     p
@@ -241,13 +272,30 @@ pub const FREE: [usize; 14] = [
     BODY_Q, BODY_METAL, BODY_FLT_RES, BODY_FLT_TAU, REV_TONE, REV_CHAR,
 ];
 
+const SNARE_DICE: [(usize, f64); 12] = [
+    (SN_T_LVL, 0.05), (SN_T_DEC, 0.12), (SN_T_PITCH, 0.08), (SN_T_DRIVE, 0.2), (SN_N_LVL, 0.05), (SN_N_DEC, 0.12),
+    (SN_N_HP, 0.1), (SN_N_DRIVE, 0.2), (SN_C_LVL, 0.1), (SN_R_LVL, 0.1), (SN_B_DRIVE, 0.1), (SN_B_HIGH, 0.1),
+];
+const SNARE_FREE: [usize; 6] = [SN_N_PK_F, SN_N_CLOSE_MS, SN_T_ROUND, SN_M_BRIGHT, SN_R_CHAR, SN_R_TONE];
+const E808_DICE: [(usize, f64); 12] = [
+    (E8_S_TUNE, 0.0), (E8_S_DIVE, 0.1), (E8_S_DIVE_MS, 0.15), (E8_S_DEC, 0.1), (E8_S_GATE, 0.05), (E8_F_AMT, 0.15),
+    (E8_P_DRIVE, 0.15), (E8_P_TONE, 0.1), (E8_P_CLEAN, 0.05), (E8_P_OTT, 0.05), (E8_P_LOW, 0.05), (E8_P_CLIP, 0.1),
+];
+const E808_FREE: [usize; 3] = [E8_F_RATIO, E8_F_DEC, E8_S_DRIFT_MS];
+
+/// An engine's dice ranges and the knobs dice roams freely.
+pub fn dice_table(engine: usize) -> (&'static [(usize, f64)], &'static [usize]) {
+    match engine { 1 => (&SNARE_DICE, &SNARE_FREE), 2 => (&E808_DICE, &E808_FREE), _ => (&DICE, &FREE) }
+}
+
 pub fn roll(p: &Params, amt: f64, r: &mut tearout_dsp::dsp::Rng) -> Params {
     let mut q = p.clone();
-    for &(i, w) in DICE.iter() {
+    let (dice, free) = dice_table(crate::presets::engine_of(p));
+    for &(i, w) in dice.iter() {
         let s = &SPEC[i];
         q.0[i] = from_norm(s, (to_norm(s, p.0[i]) + (r.next() * 2.0 - 1.0) * w * amt * 2.0).clamp(0.0, 1.0));
     }
-    for &i in FREE.iter() {
+    for &i in free.iter() {
         let s = &SPEC[i];
         let u = to_norm(s, p.0[i]);
         q.0[i] = from_norm(s, u + (r.next() - u) * amt);
@@ -443,10 +491,21 @@ fn build_view(p: &Params, mix: &Sound, eng: &mut [Engine], version: u64) -> View
     let t1 = mix.l.len();
     let len_ms = t1 as f64 * 1000.0 / sr;
     let cols = ((SPEC_COLS as f64 * len_ms / VIEW_MS).round() as usize).clamp(SPEC_COLS / 2, SPEC_COLS * 4);
-    // stems: each layer soloed (others muted), reverb = mix minus the dry render
+    // stems: each layer soloed (others muted), reverb = mix minus the dry render; a snare's or 808's lanes keep the
+    // full mix's gains
     let mut stems: Vec<(&'static str, [u8; 3], f64, Vec<f32>, Vec<f32>)> = Vec::new();
+    let engine = crate::presets::engine_of(p);
+    for &(name, lvl, col, bit) in engine_lanes(engine) {
+        // an 808's noise lane is always shown; off, it's a silent lane its switch can bring in
+        let always = engine == 2 && lvl == E8_N_LVL;
+        if (p.0[lvl] <= -59.0 && !always) || sample_slot(name).is_some_and(|slot| !eng[0].has_sample(slot)) { continue; }
+        let mut q = p.clone();
+        q.0[SILENT] = (0xFFFFu32 & !(1 << bit)) as f64;
+        let o = eng[0].render(&q);
+        stems.push((name, col, p.0[lvl], o.l, o.r));
+    }
     let (head, last) = eng.split_at_mut(LAYERS.len());
-    for (k, &(name, lvl, col)) in LAYERS.iter().enumerate() {
+    for (k, &(name, lvl, col)) in LAYERS.iter().enumerate().filter(|_| engine == 0) {
         if p.0[lvl] <= -59.0 || sample_slot(name).is_some_and(|slot| !head[0].has_sample(slot)) { continue; }
         let mut q = p.clone();
         for &(_, o, _) in LAYERS.iter() { if o != lvl { q.0[o] = -60.0; } }
@@ -454,7 +513,7 @@ fn build_view(p: &Params, mix: &Sound, eng: &mut [Engine], version: u64) -> View
         let o = head[k].render(&q);
         stems.push((name, col, p.0[lvl], o.l, o.r));
     }
-    if p.0[REV_LVL] > -59.0 {
+    if engine == 0 && p.0[REV_LVL] > -59.0 {
         let mut q = p.clone();
         q.0[REV_LVL] = -60.0;
         let (dry_eng, wet_eng) = last.split_at_mut(1);

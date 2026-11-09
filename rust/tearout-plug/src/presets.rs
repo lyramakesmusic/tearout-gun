@@ -1,9 +1,9 @@
-// Gun presets, embedded from web/presets.json.
+// Factory presets, embedded: guns from web/presets.json, snares and 808s from assets/engine_presets.json.
 use std::sync::OnceLock;
-use tearout_dsp::{Params, N, SPEC};
+use tearout_dsp::{Params, N, SHARED, SPEC};
 
 #[derive(Clone)]
-pub struct Preset { pub name: String, pub p: Params }
+pub struct Preset { pub name: String, pub p: Params, pub engine: usize }
 
 pub fn all() -> &'static [Preset] {
     static P: OnceLock<Vec<Preset>> = OnceLock::new();
@@ -20,7 +20,7 @@ pub fn all() -> &'static [Preset] {
             on_c(&mut p);
             let name = base_name(e["name"].as_str().unwrap_or("?")).to_string();
             if let Some(t) = measured_tune(&name) { p.0[tearout_dsp::id::SUB_TUNE] = t; }
-            out.push(Preset { name, p });
+            out.push(Preset { name, p, engine: 0 });
         }
         // "default" is the sound the web app opens on
         // with its transient and body about half as long
@@ -37,11 +37,26 @@ pub fn all() -> &'static [Preset] {
             // and a louder, longer reverb
             p.0[REV_LVL] = -8.0;
             p.0[REV_SIZE] = (p.0[REV_SIZE] * 1.6).min(SPEC[REV_SIZE].max);
-            out.insert(0, Preset { name: "default".into(), p });
+            out.insert(0, Preset { name: "default".into(), p, engine: 0 });
+        }
+        let j: serde_json::Value = serde_json::from_str(include_str!("../assets/engine_presets.json")).unwrap_or_default();
+        for e in j.as_array().into_iter().flatten() {
+            let ps = &e["params"];
+            let engine = ps["engine"].as_f64().unwrap_or(0.0) as usize;
+            let mut p = Params::default();
+            for i in 0..N { if let Some(v) = ps.get(SPEC[i].id).and_then(|v| v.as_f64()) { p.0[i] = v; } }
+            on_c(&mut p);
+            out.push(Preset { name: e["name"].as_str().unwrap_or("?").to_string(), p, engine });
         }
         out
     })
 }
+
+/// The engine a patch belongs to: 0 gun, 1 snare, 2 808.
+pub fn engine_of(p: &Params) -> usize { tearout_dsp::dsp::js_round(p.0[tearout_dsp::id::ENGINE]).clamp(0.0, 2.0) as usize }
+
+/// Whether knob `i` belongs to a patch of `engine` (shared knobs do; the engine switch and audition mask are the plugin's own).
+pub fn in_engine(i: usize, engine: usize) -> bool { SPEC[i].group != "meta" && (SPEC[i].eng == SHARED || SPEC[i].eng as usize == engine) }
 
 /// Puts a preset in C: the note moves to its nearest C, and the sub and synth tunings round to the
 /// octave nearest their designed pitch, so every sub dives toward a C.
@@ -56,10 +71,40 @@ fn on_c(p: &mut Params) {
 pub fn retune(p: &mut Params, c: f64) {
     use tearout_dsp::id::*;
     let n0 = p.0[NOTE];
+    match engine_of(p) {
+        1 => return retune_snare(p, c),
+        2 => { p.0[NOTE] = c; return; }
+        _ => {}
+    }
     let oct = |t: f64, s: &tearout_dsp::Spec| (((n0 + t - c) / 12.0).round() * 12.0).clamp(s.min, s.max);
     p.0[NOTE] = c;
     p.0[SUB_TUNE] = oct(p.0[SUB_TUNE], &SPEC[SUB_TUNE]);
     p.0[SYN_TUNE] = oct(p.0[SYN_TUNE], &SPEC[SYN_TUNE]);
+}
+
+/// Moves a snare to play at note `c`, its tone, metal and ring keeping the pitches they were designed at.
+fn retune_snare(p: &mut Params, c: f64) {
+    use tearout_dsp::dsp::js_round;
+    use tearout_dsp::id::*;
+    use tearout_dsp::snare::shell_midi;
+    // a pitch offset as tune within its range plus whole octaves
+    let fit = |t: &mut f64, o: &mut f64, s: &tearout_dsp::Spec| {
+        while *t > 12.0 && *o < s.max { *t -= 12.0; *o += 1.0; }
+        while *t < -12.0 && *o > s.min { *t += 12.0; *o -= 1.0; }
+        *t = t.clamp(-12.0, 12.0);
+    };
+    let n0 = p.0[NOTE];
+    let (mut oct, mut tune) = (js_round(p.0[SN_T_OCT]), p.0[SN_T_TUNE] + shell_midi(n0, js_round(p.0[SN_T_OCT])) - shell_midi(c, js_round(p.0[SN_T_OCT])));
+    fit(&mut tune, &mut oct, &SPEC[SN_T_OCT]);
+    p.0[SN_T_OCT] = oct;
+    p.0[SN_T_TUNE] = tune;
+    let cls = |m: f64| (js_round(m) as i64).rem_euclid(12) as f64;
+    let (mut oct, mut tune) = (js_round(p.0[SN_M_OCT]), p.0[SN_M_TUNE] + cls(n0) - cls(c));
+    fit(&mut tune, &mut oct, &SPEC[SN_M_OCT]);
+    p.0[SN_M_OCT] = oct;
+    p.0[SN_M_TUNE] = tune;
+    p.0[SN_N_RING_ST] = (js_round(p.0[SN_N_RING_ST]) + cls(n0) - cls(c)).rem_euclid(12.0);
+    p.0[NOTE] = c;
 }
 
 /// Sub tunings measured so each sub's steady pitch, slow dive tail included, sits exactly on its C
@@ -77,18 +122,23 @@ pub fn base_name(n: &str) -> &str {
     }
 }
 
-pub fn index_of(name: &str) -> Option<usize> { all().iter().position(|p| p.name == base_name(name)) }
+pub fn index_of(name: &str) -> Option<usize> {
+    let (engine, name) = match name.split_once('/') { Some(("snare", n)) => (1, n), Some(("808", n)) => (2, n), _ => (0, name) };
+    all().iter().position(|p| p.engine == engine && p.name == base_name(name))
+}
 
 /// The preset a new instance opens on.
 pub fn default_index() -> usize { index_of("default").unwrap_or(0) }
 
 /// A preset in the menu: a factory one, or one the user saved (with the samples it layers).
 #[derive(Clone)]
-pub struct Entry { pub name: String, pub p: Params, pub user: bool, pub samples: [String; 3] }
+pub struct Entry { pub name: String, pub p: Params, pub user: bool, pub samples: [String; 3], pub engine: usize }
 
 impl Entry {
     /// How the plugin state remembers which preset is loaded.
-    pub fn key(&self) -> String { if self.user { format!("user/{}", self.name) } else { self.name.clone() } }
+    pub fn key(&self) -> String {
+        if self.user { format!("user/{}", self.name) } else { match self.engine { 1 => format!("snare/{}", self.name), 2 => format!("808/{}", self.name), _ => self.name.clone() } }
+    }
 }
 
 /// Where saved presets live: one JSON file each, in the web app's preset format plus sample paths.
@@ -101,7 +151,7 @@ fn file_name(name: &str) -> String {
 
 /// Factory presets, then saved ones by name.
 pub fn list() -> Vec<Entry> {
-    let mut out: Vec<Entry> = all().iter().map(|p| Entry { name: p.name.clone(), p: p.p.clone(), user: false, samples: Default::default() }).collect();
+    let mut out: Vec<Entry> = all().iter().map(|p| Entry { name: p.name.clone(), p: p.p.clone(), user: false, samples: Default::default(), engine: p.engine }).collect();
     let mut user: Vec<Entry> = std::fs::read_dir(user_dir())
         .into_iter()
         .flatten()
@@ -114,7 +164,8 @@ pub fn list() -> Vec<Entry> {
             for i in 0..N { p.0[i] = ps.get(SPEC[i].id).and_then(|v| v.as_f64()).unwrap_or(SPEC[i].def); }
             let mut samples: [String; 3] = Default::default();
             for (k, s) in j["samples"].as_array().into_iter().flatten().take(3).enumerate() { samples[k] = s.as_str().unwrap_or("").to_string(); }
-            Some(Entry { name: j["name"].as_str()?.to_string(), p, user: true, samples })
+            let engine = engine_of(&p);
+            Some(Entry { name: j["name"].as_str()?.to_string(), p, user: true, samples, engine })
         })
         .collect();
     user.sort_by_key(|e| e.name.to_lowercase());
@@ -132,7 +183,9 @@ pub fn taken(name: &str, current: Option<&str>) -> bool {
 pub fn save(name: &str, p: &Params, samples: &[String; 3]) -> std::io::Result<()> {
     let d = user_dir();
     std::fs::create_dir_all(&d)?;
-    let params: serde_json::Map<String, serde_json::Value> = (0..N).map(|i| (SPEC[i].id.to_string(), serde_json::json!(p.0[i]))).collect();
+    let engine = engine_of(p);
+    let mut params: serde_json::Map<String, serde_json::Value> = (0..N).filter(|&i| in_engine(i, engine)).map(|i| (SPEC[i].id.to_string(), serde_json::json!(p.0[i]))).collect();
+    params.insert("engine".into(), serde_json::json!(engine));
     let j = serde_json::json!({ "name": name, "params": params, "samples": samples });
     std::fs::write(d.join(file_name(name)), serde_json::to_string_pretty(&j).unwrap_or_default() + "\n")
 }

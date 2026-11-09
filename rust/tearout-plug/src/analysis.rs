@@ -135,11 +135,13 @@ pub fn third_oct(x: &[f32], sr: f64) -> [f64; TOB_BANDS] {
     })
 }
 
-/// The gun family's reference balance, dB re its loudest band.
-pub fn gun_target() -> &'static [f64] {
-    static T: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let j: serde_json::Value = serde_json::from_str(include_str!("../../../web/targets.json")).unwrap_or_default();
-        j["gun"].as_array().into_iter().flatten().filter_map(|v| v.as_f64()).collect()
-    })
+/// An engine's reference balance, dB re its loudest band: fitted guns and snares have one.
+pub fn target(engine: usize) -> Option<&'static [f64]> {
+    static T: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    static V: std::sync::OnceLock<[Vec<f64>; 2]> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
+        let j = T.get_or_init(|| serde_json::from_str(include_str!("../../../web/targets.json")).unwrap_or_default());
+        ["gun", "snare"].map(|k| j[k].as_array().into_iter().flatten().filter_map(|v| v.as_f64()).collect())
+    });
+    v.get(engine).map(|x| x.as_slice())
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tearout-plug"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
@@ -21,6 +21,7 @@ nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git" }
 egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", default-features = false }
 crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 cpal = { version = "0.15", optional = true }
 symphonia = { version = "0.5", default-features = false, features = ["wav", "aiff", "flac", "pcm", "mp3"] }

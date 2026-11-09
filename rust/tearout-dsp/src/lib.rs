@@ -1,4 +1,4 @@
-//! Tearout gun engine: deterministic offline renderer of one-shot (or burst) gun hits.
+//! Tearout engines: deterministic offline renderers of one-shot gun, snare and 808 hits.
 //! `Engine::render(&Params)` returns stereo f32 at 48 kHz.
 
 pub mod dsp;
@@ -6,9 +6,11 @@ pub mod spec;
 mod layers;
 mod chain;
 mod engine;
+pub mod snare;
+pub mod e808;
 
 pub use engine::{Engine, Out};
-pub use spec::{id, Scale, Spec, N, SPEC};
+pub use spec::{id, Scale, Spec, N, SHARED, SPEC};
 
 pub const SR: f64 = 48000.0;
 

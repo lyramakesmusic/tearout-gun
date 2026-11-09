@@ -15,6 +15,7 @@ pub mod limiter;
 pub mod macos;
 pub mod params;
 pub mod presets;
+pub mod recipes;
 pub mod roll;
 pub mod tips;
 #[cfg(windows)]

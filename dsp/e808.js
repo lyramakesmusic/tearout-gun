@@ -21,12 +21,14 @@ function subVoice(p, n, sr) {
   }
   return x;
 }
-// attack → hold → exponential decay (dec = time to −60 dB) → gate at `length` with a raised-cosine release
+// raised-cosine attack, 6 ms at the least so the hit opens without a click → hold → exponential decay (dec = time to −60 dB) → gate at `length` with a raised-cosine release
+const MIN_ATTACK_MS = 6;
 function ampEnv(p, n, sr) {
   const e = new Float32Array(n), A = (p.e8_s_att * sr) / 1000, H = A + (p.e8_s_hold * sr) / 1000, D = Math.max(1, (p.e8_s_dec * sr) / 1000);
-  const G = (p.e8_s_gate * sr) / 1000, R = Math.max(1, (p.e8_s_rel * sr) / 1000);
+  const G = (p.e8_s_gate * sr) / 1000, R = Math.max(1, (p.e8_s_rel * sr) / 1000), S = (Math.max(p.e8_s_att, MIN_ATTACK_MS) * sr) / 1000;
   for (let i = 0; i < n; i++) {
-    let v = i < A ? i / A : i < H ? 1 : Math.exp((-6.9 * (i - H)) / D);
+    let v = i < H ? 1 : Math.exp((-6.9 * (i - H)) / D);
+    if (i < S) v *= 0.5 - 0.5 * Math.cos((Math.PI * i) / S);
     if (i > G) { const r = (i - G) / R; v *= r >= 1 ? 0 : 0.5 + 0.5 * Math.cos(Math.PI * r); }
     e[i] = v;
   }

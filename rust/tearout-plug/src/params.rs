@@ -21,6 +21,20 @@ pub fn group_name(g: &str) -> &'static str {
         "crunch" => "crunch",
         "master" => "master",
         "burst" => "burst",
+        "sn_hit" => "snare hit",
+        "sn_click" => "snare click",
+        "sn_tone" => "snare tone",
+        "sn_noise" => "snare noise",
+        "sn_metal" => "snare metal",
+        "sn_clap" => "snare clap",
+        "sn_width" => "snare width",
+        "sn_room" => "snare room",
+        "sn_bus" => "snare bus",
+        "e8_sub" => "808 sub",
+        "e8_fm" => "808 FM",
+        "e8_noise" => "808 noise",
+        "e8_post" => "808 post",
+        "meta" => "engine",
         g if g.starts_with("sample") => "samples",
         _ => "other",
     }
@@ -81,6 +95,8 @@ impl Default for GunKnobs {
                 let mut fp = FloatParam::new(format!("{} {}", group_name(s.group), s.label), to_norm(s, pre.0[i]) as f32, FloatRange::Linear { min: 0.0, max: 1.0 })
                     .with_value_to_string(Arc::new(move |u| fmt_value(&s2, from_norm(&s2, u as f64))));
                 if s.scale == Scale::Int && s.max > s.min { fp = fp.with_step_size(1.0 / (s.max - s.min) as f32); }
+                // the engine dropdown and the audition mask are the plugin's own: saved with the session, not the host's to move
+                if s.group == "meta" { fp = fp.hide().non_automatable(); }
                 fp
             })
             .collect();
@@ -103,6 +119,18 @@ impl GunKnobs {
     }
 }
 
+/// What an engine was left on when the plugin moved to another: the knobs and files the engines share.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct EngineLeft {
+    pub note: f64,
+    pub len: f64,
+    pub seed: f64,
+    pub preset: String,
+    pub sample_knobs: Vec<f64>,
+    pub samples: [String; 3],
+    pub sample_names: [String; 3],
+}
+
 #[derive(Params)]
 pub struct PlugParams {
     #[persist = "editor-state"]
@@ -115,6 +143,9 @@ pub struct PlugParams {
     /// Their names in the editor.
     #[persist = "sample-names"]
     pub sample_names: Arc<std::sync::RwLock<[String; 3]>>,
+    /// Per engine, what it was left on.
+    #[persist = "engines"]
+    pub engine_left: Arc<std::sync::RwLock<[Option<EngineLeft>; 3]>>,
 
     #[nested(group = "gun")]
     pub gun: GunKnobs,
@@ -152,6 +183,7 @@ impl Default for PlugParams {
             preset: Arc::new(std::sync::RwLock::new(String::new())),
             samples: Arc::new(std::sync::RwLock::new(Default::default())),
             sample_names: Arc::new(std::sync::RwLock::new(Default::default())),
+            engine_left: Arc::new(std::sync::RwLock::new(Default::default())),
             gun: GunKnobs::default(),
             duck: FloatParam::new("duck", 0.7, FloatRange::Linear { min: 0.0, max: 1.0 }).with_value_to_string(Arc::new(|v| format!("{:.0}%", v * 100.0))),
             duck_rel: FloatParam::new("duck release", 120.0, FloatRange::Skewed { min: 5.0, max: 2000.0, factor: 0.3 }).with_unit(" ms").with_value_to_string(Arc::new(|v| format!("{:.0}", v))),
